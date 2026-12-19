@@ -154,8 +154,14 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
+      # Releases に載せるのは KBProbe と各 OS のアプリだけ (GitHub Pages 用の github-pages は除く)
       - uses: actions/download-artifact@v8
         with:
+          name: firmware
+          path: release
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
           path: release
           merge-multiple: true
       - name: Add firmware source
