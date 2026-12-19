@@ -1,0 +1,117 @@
+name: Build
+
+# main への push / PR: テストとビルドの確認
+# v* のタグを push: Windows / macOS / Linux 版とファームウェアを Releases に公開
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node tests/run-tests.js
+
+  firmware:
+    name: KBProbe firmware
+    runs-on: ubuntu-latest
+    env:
+      PICO_INDEX: https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+    steps:
+      - uses: actions/checkout@v7
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install cores
+        run: |
+          arduino-cli core update-index --additional-urls "$PICO_INDEX"
+          arduino-cli core install arduino:avr rp2040:rp2040 --additional-urls "$PICO_INDEX"
+      - name: Compile
+        run: |
+          set -e
+          mkdir -p out
+          build() { arduino-cli compile --fqbn "$1" --output-dir "build/$2" --additional-urls "$PICO_INDEX" firmware/kbprobe; }
+          build arduino:avr:leonardo promicro
+          cp build/promicro/kbprobe.ino.hex out/kbprobe-promicro-atmega32u4.hex
+          build rp2040:rp2040:rpipico pico
+          cp build/pico/kbprobe.ino.uf2 out/kbprobe-rp2040-pico.uf2
+          build rp2040:rp2040:generic generic
+          cp build/generic/kbprobe.ino.uf2 out/kbprobe-rp2040-generic.uf2
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: out/
+          if-no-files-found: error
+
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    needs: [test, firmware]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: --win
+          - os: macos-latest
+            target: --mac
+          - os: ubuntu-latest
+            target: --linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          name: firmware
+          path: firmware/prebuilt
+      - name: Use tag as version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+      - name: Build
+        run: npx electron-builder ${{ matrix.target }} --publish never
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.deb
+            !dist/__uninstaller*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Add firmware source
+        run: |
+          (cd firmware && zip -r ../release/kbprobe-arduino-sketch.zip kbprobe)
+          ls -l release
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: release/*
+          generate_release_notes: true
+          body_path: .github/release-notes.md

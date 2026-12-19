@@ -1,0 +1,115 @@
+{
+  "name": "kb-matrix-mapper",
+  "productName": "KB Matrix Mapper",
+  "version": "0.1.0",
+  "description": "自作キーボードの配線をスイッチを押して調べ、VIA / Vial の JSON と QMK のキーボード定義を作るアプリ",
+  "main": "electron/main.js",
+  "desktopName": "kb-matrix-mapper.desktop",
+  "license": "MIT",
+  "author": "happytaan",
+  "homepage": "https://github.com/happytaan/kb-matrix-mapper",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/happytaan/kb-matrix-mapper.git"
+  },
+  "keywords": [
+    "keyboard",
+    "qmk",
+    "via",
+    "vial",
+    "pro-micro",
+    "rp2040",
+    "handwired"
+  ],
+  "scripts": {
+    "start": "electron .",
+    "test": "node tests/run-tests.js",
+    "dist": "electron-builder --publish never",
+    "dist:win": "electron-builder --win --publish never",
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:linux": "electron-builder --linux --publish never"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "io.github.happytaan.kbmatrixmapper",
+    "productName": "KB Matrix Mapper",
+    "artifactName": "KB-Matrix-Mapper-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**",
+      "app/**",
+      "build/icon.png",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "firmware",
+        "to": "firmware"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "KB-Matrix-Mapper-${version}-win-${arch}-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "KB-Matrix-Mapper-${version}-win-${arch}-portable.${ext}"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.developer-tools",
+      "identity": "-",
+      "hardenedRuntime": false
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Development",
+      "maintainer": "happytaan",
+      "syncDesktopName": true
+    },
+    "publish": null
+  }
+}

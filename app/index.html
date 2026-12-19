@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KB Matrix Mapper – VIA / Vial JSON ジェネレーター</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header>
+  <h1>KB Matrix Mapper <small>自作キーボードの配線を調べて VIA / Vial の JSON を作る</small></h1>
+  <div class="hdr-actions">
+    <button id="btnNew" title="新しいプロジェクト">新規</button>
+    <button id="btnOpen" title="保存したプロジェクト (.kbmm.json) を開く">開く</button>
+    <button id="btnSave" title="作業中の状態をファイルに保存">保存</button>
+    <button id="btnImportKle" title="Keyboard Layout Editor のデータや VIA の JSON から配列を読み込む">KLE 読込</button>
+    <input type="file" id="fileInput" accept=".json,.txt,application/json" hidden>
+  </div>
+</header>
+
+<main>
+  <aside id="left" class="panel">
+    <section>
+      <h2><span class="step">1</span>キーボードを接続</h2>
+      <div id="serialUnsupported" class="msg warn" hidden>
+        このブラウザは Web Serial に対応していません。PC 版の Chrome または Edge で開いてください。
+      </div>
+      <p class="hint">MCU に <b>KBProbe</b> ファームウェアを書き込んでから接続します。</p>
+      <div id="fwLinks" class="fw-links"></div>
+      <div class="btns">
+        <button id="btnConnect" class="primary">接続</button>
+        <button id="btnDemo">デモで試す</button>
+        <button id="btnDisconnect" hidden>切断</button>
+      </div>
+      <div id="connStatus" class="status">未接続</div>
+    </section>
+
+    <section>
+      <h2><span class="step">2</span>スイッチを 1 つずつ押す</h2>
+      <ul class="hint">
+        <li>押したスイッチがキーとして追加され、配線 (ピンの組) が記録されます。</li>
+        <li>空いている場所をクリックすると、次のキーの追加位置が変わります。<kbd>Enter</kbd> で次の行へ。</li>
+        <li>未割り当てのキー (点線) を選んでから押すと、そのキーに割り当てられます。</li>
+      </ul>
+      <label class="check"><input type="checkbox" id="optAutoAdd" checked> 新しいスイッチを自動で追加</label>
+      <div class="btns">
+        <button id="btnNewRow">次の行へ</button>
+        <span id="cursorInfo" class="muted"></span>
+      </div>
+      <div id="lastEvent" class="last-event">—</div>
+    </section>
+
+    <section id="demoPanel" hidden>
+      <h2>デモ: 仮想キーボード (4×12)</h2>
+      <p class="hint">マスを押すと実機のスイッチを押したのと同じ信号が届きます。</p>
+      <label class="check"><input type="checkbox" id="optDemoNoDiode"> ダイオードなし配線にする</label>
+      <div id="demoGrid"></div>
+    </section>
+
+    <section>
+      <h2>ピン</h2>
+      <p class="hint">誤検出するピンはチェックを外すと無視します。</p>
+      <div id="pinList" class="muted">接続するとピンの一覧が表示されます</div>
+    </section>
+
+    <section>
+      <h2>通信ログ</h2>
+      <pre id="log"></pre>
+    </section>
+  </aside>
+
+  <div id="center">
+    <div id="toolbar">
+      <div class="group">
+        <button id="btnAddKey" title="スイッチ未割り当てのキーを追加">＋ キー</button>
+        <button id="btnDelete" title="選択したキーを削除 (Delete)">削除</button>
+        <button id="btnUnassign" title="選択したキーのスイッチ割り当てを解除">割当解除</button>
+      </div>
+      <div class="group" id="widthBtns">
+        <span class="label">幅</span>
+      </div>
+      <div class="group">
+        <button id="btnTall" title="高さ 2u / 1u を切り替え">縦2u</button>
+        <button id="btnRotL" title="左に 15° 回転">⟲</button>
+        <button id="btnRotR" title="右に 15° 回転">⟳</button>
+      </div>
+      <div class="group">
+        <button id="btnUndo" title="元に戻す (Ctrl+Z)">↶</button>
+        <button id="btnRedo" title="やり直し (Ctrl+Y)">↷</button>
+      </div>
+      <div class="group">
+        <button id="btnLearn" title="選択中のキーに、PC のキーボードで押したキーのキーコードを設定する">キーコード入力モード</button>
+        <button id="btnGuessKc" title="KLE の刻印からキーコードを推測して設定">刻印から推測</button>
+      </div>
+      <div class="group">
+        <button id="btnZoomOut">−</button>
+        <span id="zoomLabel">100%</span>
+        <button id="btnZoomIn">＋</button>
+      </div>
+    </div>
+    <div id="learnBanner" hidden>キーコード入力モード: キーを選んで PC のキーボードで押すと設定され、次のキーへ進みます。終わったらボタンをもう一度押してください。</div>
+    <div id="canvasWrap" tabindex="0">
+      <svg id="board" xmlns="http://www.w3.org/2000/svg"></svg>
+    </div>
+    <div id="statusbar"></div>
+  </div>
+
+  <aside id="right" class="panel">
+    <section>
+      <h2>選択中のキー</h2>
+      <div id="props"></div>
+    </section>
+
+    <section>
+      <h2><span class="step">3</span>マトリクス (自動推定)</h2>
+      <div id="matrixInfo"></div>
+    </section>
+
+    <section>
+      <h2><span class="step">4</span>書き出し</h2>
+      <div class="form">
+        <label>キーボード名 <input id="metaName"></label>
+        <label>メーカー名 <input id="metaManufacturer"></label>
+        <label>メンテナ (GitHub ID など) <input id="metaMaintainer"></label>
+        <div class="two">
+          <label>Vendor ID <input id="metaVid" placeholder="0xFEED"></label>
+          <label>Product ID <input id="metaPid" placeholder="0x0001"></label>
+        </div>
+        <label>MCU / ブートローダー <select id="metaTarget"></select></label>
+      </div>
+      <div class="export-btns">
+        <button data-export="via" class="primary">VIA 用 JSON</button>
+        <button data-export="vial" class="primary">Vial 用 vial.json</button>
+        <button data-export="keyboard">QMK keyboard.json</button>
+        <button data-export="keymap">keymap.c</button>
+        <button data-export="kle">KLE JSON</button>
+        <button data-export="zip" class="accent">QMK / Vial 一式 (ZIP)</button>
+      </div>
+      <p class="hint">VIA / Vial で使うには、この JSON と一致する QMK ファームウェアが必要です。ZIP にはビルドに必要なファイル一式が入っています。</p>
+    </section>
+  </aside>
+</main>
+
+<div id="modal" class="overlay" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="modalTitle"></h3>
+      <button id="modalClose" title="閉じる">✕</button>
+    </div>
+    <div id="modalNotes"></div>
+    <pre id="modalBody"></pre>
+    <div class="modal-foot">
+      <button id="modalCopy">コピー</button>
+      <button id="modalDownload" class="primary">ダウンロード</button>
+    </div>
+  </div>
+</div>
+
+<div id="portModal" class="overlay" hidden>
+  <div class="modal-box small">
+    <div class="modal-head">
+      <h3>接続するキーボードを選択</h3>
+      <button id="portClose" title="閉じる">✕</button>
+    </div>
+    <div id="portList" class="port-list"></div>
+    <p class="hint port-hint">KBProbe を書き込んだキーボードを USB で接続してください。一覧は自動で更新されます。<br>
+      一度選んだキーボードは、次回から USB を挿すだけで自動接続されます。</p>
+    <div class="modal-foot">
+      <button id="portCancel">キャンセル</button>
+      <button id="portOk" class="primary" disabled>接続</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" hidden></div>
+<datalist id="kcList"></datalist>
+
+<script src="js/keycodes.js"></script>
+<script src="js/kle.js"></script>
+<script src="js/matrix.js"></script>
+<script src="js/zip.js"></script>
+<script src="js/exporters.js"></script>
+<script src="js/serial.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
