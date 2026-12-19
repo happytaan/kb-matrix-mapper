@@ -2,7 +2,9 @@
 'use strict';
 
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
+const { spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
@@ -10,34 +12,10 @@ const ROOT = path.join(__dirname, '..');
 
 let win = null;
 let pendingPortCallback = null;
-
-// ------------------------------------------------------------ 信頼済みデバイス
-// ブラウザ版と同じく、一度選んだデバイスは次回から自動接続できるように覚えておく
-const trustedFile = () => path.join(app.getPath('userData'), 'trusted-serial-devices.json');
-
-function loadTrusted() {
-  try { return JSON.parse(fs.readFileSync(trustedFile(), 'utf8')); } catch (e) { return []; }
-}
-
-function saveTrusted(list) {
-  try { fs.writeFileSync(trustedFile(), JSON.stringify(list, null, 2)); } catch (e) { /* 書き込めなくても動作は続ける */ }
-}
-
-function deviceKey(d) {
-  return [d.vendorId || '', d.productId || '', d.serialNumber || ''].join(':');
-}
-
-function isTrusted(d) {
-  if (!d || !d.vendorId) return false;
-  return loadTrusted().includes(deviceKey(d));
-}
-
-function trust(d) {
-  if (!d || !d.vendorId) return;
-  const list = loadTrusted();
-  const k = deviceKey(d);
-  if (!list.includes(k)) { list.push(k); saveTrusted(list); }
-}
+let lastPortList = [];
+// 書き込み時: ブートローダーのポートが現れたら自動で選ぶ
+let autoBoot = null;        // { ids: Set('2341:0036', ...), until }
+let pendingAuto = null;     // { callback, timer }
 
 function portInfo(p) {
   return {
@@ -50,22 +28,49 @@ function portInfo(p) {
   };
 }
 
-let lastPortList = [];
+/** Electron が渡す vendorId / productId (10 進の文字列) → 'VVVV:PPPP' */
+function usbKey(p) {
+  const n = (v) => {
+    if (v == null || v === '') return null;
+    const x = /^0x/i.test(String(v)) ? parseInt(v, 16) : parseInt(v, 10);
+    return isFinite(x) ? x.toString(16).toUpperCase().padStart(4, '0') : null;
+  };
+  const v = n(p.vendorId), d = n(p.productId);
+  return v && d ? v + ':' + d : '';
+}
+
+function isAutoBootPort(p) {
+  if (!autoBoot) return false;
+  if (process.env.KBMM_TEST_ANYPORT) return true;     // テスト用 (実機のブートローダーがない環境)
+  return autoBoot.ids.has(usbKey(p));
+}
+
+function finishAuto(portId) {
+  if (!pendingAuto) return;
+  clearTimeout(pendingAuto.timer);
+  const cb = pendingAuto.callback;
+  pendingAuto = null;
+  cb(portId || '');
+}
 
 function firmwareDir() {
   return app.isPackaged ? path.join(process.resourcesPath, 'firmware') : path.join(ROOT, 'firmware');
 }
 
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
 // ------------------------------------------------------------ ウィンドウ
 function createWindow() {
   win = new BrowserWindow({
-    width: 1500,
-    height: 940,
-    minWidth: 1100,
-    minHeight: 680,
+    width: 1520,
+    height: 960,
+    minWidth: 1180,
+    minHeight: 720,
     title: 'KB Matrix Mapper',
     icon: path.join(ROOT, 'build', 'icon.png'),
-    backgroundColor: '#f4f5f7',
+    backgroundColor: '#0b0f17',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -80,27 +85,41 @@ function createWindow() {
   // navigator.serial.requestPort() が呼ばれたとき: 画面側のポート選択ダイアログに一覧を渡す
   ses.on('select-serial-port', (event, portList, webContents, callback) => {
     event.preventDefault();
+    if (autoBoot) {
+      // 書き込み中: ブートローダーのポートを待って自動で選ぶ (画面には一覧を出さない)
+      finishAuto('');
+      const found = portList.find(isAutoBootPort);
+      if (found) { callback(found.portId); return; }
+      const left = Math.max(0, autoBoot.until - Date.now());
+      pendingAuto = { callback: callback, timer: setTimeout(() => finishAuto(''), left) };
+      return;
+    }
     if (pendingPortCallback) pendingPortCallback('');
     pendingPortCallback = callback;
     lastPortList = portList.map(portInfo);
     webContents.send('serial:ports', lastPortList);
   });
   ses.on('serial-port-added', (event, port) => {
+    if (pendingAuto && isAutoBootPort(port)) { finishAuto(port.portId); return; }
     if (!pendingPortCallback) return;
     lastPortList = lastPortList.filter((p) => p.portId !== port.portId).concat([portInfo(port)]);
-    win.webContents.send('serial:ports', lastPortList);
+    send('serial:ports', lastPortList);
   });
   ses.on('serial-port-removed', (event, port) => {
     if (!pendingPortCallback) return;
     lastPortList = lastPortList.filter((p) => p.portId !== port.portId);
-    win.webContents.send('serial:ports', lastPortList);
+    send('serial:ports', lastPortList);
   });
 
-  const allowed = new Set(['serial', 'clipboard-sanitized-write']);
+  const allowed = new Set(['serial', 'clipboard-sanitized-write', 'fileSystem']);
   ses.setPermissionCheckHandler((wc, permission) => allowed.has(permission));
   ses.setPermissionRequestHandler((wc, permission, cb) => cb(allowed.has(permission)));
-  // getPorts() と USB 抜き差しの通知: 以前に選んだデバイスだけ許可する
-  ses.setDevicePermissionHandler((details) => details.deviceType === 'serial' && isTrusted(details.device));
+  // シリアルポートの使用許可。この画面 (アプリ同梱の file://) にだけ許可する。
+  // ※ ここで false を返すと、ポート選択ダイアログで選んだポートでも開けなくなる
+  //   (Windows では選んだポートの情報に VID/PID が含まれないため、以前は判定に失敗していた)。
+  //   どのポートに自動接続するかは画面側で KBProbe と通信できたボードだけに絞っている。
+  ses.setDevicePermissionHandler((details) =>
+    details.deviceType === 'serial' && String(details.origin || '').startsWith('file://'));
 
   // 外部リンクは既定のブラウザで開く
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -118,17 +137,213 @@ function createWindow() {
 ipcMain.on('serial:choose', (event, portId) => {
   if (!pendingPortCallback) return;
   const chosen = lastPortList.find((p) => p.portId === portId);
-  if (chosen) trust(chosen);
   pendingPortCallback(chosen ? chosen.portId : '');
   pendingPortCallback = null;
 });
 
-ipcMain.handle('app:open-firmware', async () => {
-  const err = await shell.openPath(firmwareDir());
-  return err || '';
+// ブートローダーのポートを自動で選んで navigator.serial.requestPort() を完了させる。
+// requestPort() はユーザー操作の中でしか呼べないため、userGesture 付きで画面側の関数を呼び出す。
+ipcMain.handle('serial:request-bootloader', async (event, { ids, timeoutMs }) => {
+  if (!win || event.sender !== win.webContents) return false;
+  finishAuto('');
+  autoBoot = { ids: new Set(ids || []), until: Date.now() + Math.min(Math.max(timeoutMs || 30000, 1000), 120000) };
+  try {
+    return !!(await win.webContents.executeJavaScript(
+      'window.__kbmmRequestBootPort ? window.__kbmmRequestBootPort() : false', true));
+  } catch (e) {
+    return false;
+  } finally {
+    autoBoot = null;
+    finishAuto('');
+  }
+});
+ipcMain.on('serial:cancel-bootloader', () => finishAuto(''));
+
+ipcMain.handle('app:open-firmware', async () => (await shell.openPath(firmwareDir())) || '');
+ipcMain.handle('app:info', () => ({ version: app.getVersion(), repoUrl: REPO_URL, platform: process.platform }));
+
+// ------------------------------------------------------------ 同梱の KBProbe
+const PREBUILT = () => path.join(firmwareDir(), 'prebuilt');
+
+ipcMain.handle('fw:bundled', () => {
+  try {
+    return fs.readdirSync(PREBUILT()).filter((n) => /\.(hex|uf2)$/i.test(n));
+  } catch (e) { return []; }
 });
 
-ipcMain.handle('app:info', () => ({ version: app.getVersion(), repoUrl: REPO_URL, platform: process.platform }));
+ipcMain.handle('fw:read', (event, name) => {
+  if (!/^[\w.-]+\.(hex|uf2)$/i.test(name)) throw new Error('不正なファイル名です');
+  return new Uint8Array(fs.readFileSync(path.join(PREBUILT(), name)));
+});
+
+// ------------------------------------------------------------ RP2040 (UF2) の書き込み
+function uf2Roots() {
+  const roots = [];
+  const user = os.userInfo().username;
+  if (process.platform === 'win32') {
+    for (let c = 68; c <= 90; c++) roots.push(String.fromCharCode(c) + ':\\');   // D:〜Z:
+  } else {
+    const dirs = process.platform === 'darwin'
+      ? ['/Volumes']
+      : ['/media/' + user, '/run/media/' + user, '/media', '/mnt'];
+    for (const d of dirs) {
+      try { fs.readdirSync(d).forEach((n) => roots.push(path.join(d, n))); } catch (e) { /* なし */ }
+    }
+  }
+  return roots;
+}
+
+function findUf2Drives() {
+  const found = [];
+  for (const r of uf2Roots()) {
+    try {
+      const info = fs.readFileSync(path.join(r, 'INFO_UF2.TXT'), 'utf8');
+      found.push({ path: r, info: info.slice(0, 300) });
+    } catch (e) { /* UF2 ドライブではない */ }
+  }
+  return found;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+ipcMain.handle('uf2:drives', () => findUf2Drives());
+
+let uf2Cancel = false;
+ipcMain.on('uf2:cancel', () => { uf2Cancel = true; });
+
+ipcMain.handle('uf2:write', async (event, { data, timeoutMs }) => {
+  const until = Date.now() + (timeoutMs || 30000);
+  uf2Cancel = false;
+  while (Date.now() < until) {
+    if (uf2Cancel) return { ok: false, error: 'cancel' };
+    const drives = findUf2Drives();
+    if (drives.length) {
+      const drive = drives[0];
+      const file = path.join(drive.path, 'firmware.uf2');
+      try {
+        fs.writeFileSync(file, Buffer.from(data));
+      } catch (e) {
+        // 書き込み直後にボードが再起動してドライブが消えると、エラーになることがある
+        if (fs.existsSync(drive.path)) return { ok: false, error: e.message, drive: drive.path };
+      }
+      return { ok: true, drive: drive.path };
+    }
+    await sleep(500);
+  }
+  return { ok: false, error: 'timeout' };
+});
+
+// ------------------------------------------------------------ QMK CLI でのビルド
+const exists = (p) => { try { fs.accessSync(p); return true; } catch (e) { return false; } };
+
+function extraPath() {
+  const home = os.homedir();
+  return ['/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.local', 'bin'), '/usr/bin', '/bin'];
+}
+
+function findQmk() {
+  if (process.platform === 'win32') {
+    for (const root of ['C:\\QMK_MSYS', path.join(os.homedir(), 'QMK_MSYS')]) {
+      const bash = path.join(root, 'usr', 'bin', 'bash.exe');
+      if (exists(bash)) return { kind: 'msys', bash: bash, label: root };
+    }
+    for (const d of (process.env.PATH || '').split(';')) {
+      const p = path.join(d, 'qmk.exe');
+      if (d && exists(p)) return { kind: 'exe', cmd: p, label: p };
+    }
+    return null;
+  }
+  const dirs = (process.env.PATH || '').split(':').concat(extraPath());
+  for (const d of dirs) {
+    const p = path.join(d, 'qmk');
+    if (d && exists(p)) return { kind: 'exe', cmd: p, label: p };
+  }
+  return null;
+}
+
+function quote(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
+function runQmk(q, args, cwd, onData) {
+  return new Promise((resolve) => {
+    let child;
+    const env = Object.assign({}, process.env);
+    if (process.platform !== 'win32') env.PATH = [env.PATH || ''].concat(extraPath()).join(':');
+    if (q.kind === 'msys') {
+      env.MSYSTEM = 'MINGW64';
+      env.CHERE_INVOKING = '1';
+      child = spawn(q.bash, ['-lc', ['qmk'].concat(args).map(quote).join(' ')], { cwd: cwd, env: env, windowsHide: true });
+    } else {
+      child = spawn(q.cmd, args, { cwd: cwd, env: env, windowsHide: true });
+    }
+    let out = '';
+    const onChunk = (b) => { const t = b.toString(); out += t; if (onData) onData(t); };
+    child.stdout.on('data', onChunk);
+    child.stderr.on('data', onChunk);
+    child.on('error', (e) => resolve({ code: -1, out: out + '\n' + e.message }));
+    child.on('close', (code) => resolve({ code: code, out: out }));
+  });
+}
+
+function toNativePath(p) {
+  p = String(p || '').trim();
+  const m = /^\/([a-zA-Z])\/(.*)$/.exec(p);           // MSYS 形式 /c/Users/... → C:/Users/...
+  if (process.platform === 'win32' && m) return m[1].toUpperCase() + ':/' + m[2];
+  return p;
+}
+
+const stripAnsi = (t) => String(t || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+
+/** qmk_firmware の場所 ("qmk env" の QMK_HOME、古い CLI は "qmk config user.qmk_home") */
+async function findQmkHome(q) {
+  const env = stripAnsi((await runQmk(q, ['env'], os.homedir())).out);
+  let m = /^QMK_HOME="?([^"\r\n]*)"?\s*$/m.exec(env);
+  if (m && m[1].trim()) return toNativePath(m[1]);
+  const conf = stripAnsi((await runQmk(q, ['config', 'user.qmk_home'], os.homedir())).out);
+  // 例: user.qmk_home=/home/me/qmk_firmware (config)
+  m = /user\.qmk_home\s*=\s*(.*?)\s*(?:\((?:config|default|env|cli|arg)[^)]*\))?\s*$/m.exec(conf);
+  return m && m[1] && m[1] !== 'None' ? toNativePath(m[1]) : '';
+}
+
+async function qmkInfo() {
+  const q = findQmk();
+  if (!q) return { found: false };
+  const home = await findQmkHome(q);
+  const ok = home && exists(path.join(home, 'keyboards'));
+  return {
+    found: true,
+    label: q.label,
+    qmkHome: ok ? home : '',
+    vial: ok && exists(path.join(home, 'quantum', 'vial.c')),
+    error: ok ? '' : 'qmk_firmware の場所が設定されていません。ターミナルで "qmk setup" を実行してください。',
+  };
+}
+
+ipcMain.handle('qmk:info', () => qmkInfo());
+
+ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
+  if (!/^[a-z0-9_]+$/.test(kb)) return { ok: false, error: 'キーボード名が不正です' };
+  if (!/^[a-z0-9_]+$/.test(keymap)) return { ok: false, error: 'キーマップ名が不正です' };
+  const info = await qmkInfo();
+  if (!info.found) return { ok: false, error: 'QMK CLI が見つかりません' };
+  if (!info.qmkHome) return { ok: false, error: info.error };
+  const q = findQmk();
+  const base = path.join(info.qmkHome, 'keyboards', 'kbmm');
+  const kbDir = path.join(base, kb);
+  fs.rmSync(kbDir, { recursive: true, force: true });
+  for (const f of files) {
+    const target = path.join(base, f.name);
+    if (!target.startsWith(kbDir + path.sep)) return { ok: false, error: '不正なファイルパス: ' + f.name };
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, f.content);
+  }
+  send('qmk:log', '$ qmk compile -kb kbmm/' + kb + ' -km ' + keymap + '\n');
+  const jobs = String(Math.max(1, Math.min(8, os.cpus().length)));
+  const r = await runQmk(q, ['compile', '-kb', 'kbmm/' + kb, '-km', keymap, '-j', jobs], info.qmkHome, (t) => send('qmk:log', t));
+  const stem = 'kbmm_' + kb + '_' + keymap;
+  const out = ['.uf2', '.hex', '.bin'].map((e) => path.join(info.qmkHome, stem + e)).find(exists);
+  if (r.code !== 0 || !out) return { ok: false, error: 'ビルドに失敗しました (ログを確認してください)', log: r.out };
+  return { ok: true, name: path.basename(out), path: out, data: new Uint8Array(fs.readFileSync(out)) };
+});
 
 // ------------------------------------------------------------ メニュー
 function buildMenu() {

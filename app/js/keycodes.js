@@ -42,7 +42,8 @@
     KC_QUOT: "'", KC_GRV: '`', KC_COMM: ',', KC_DOT: '.', KC_SLSH: '/', KC_NUBS: '\\|',
     KC_INT1: 'ろ', KC_INT2: 'かな', KC_INT3: '¥', KC_INT4: '変換', KC_INT5: '無変換',
     KC_LNG1: 'かな', KC_LNG2: '英数', KC_MUTE: 'Mute', KC_VOLU: 'Vol+', KC_VOLD: 'Vol-',
-    QK_BOOT: 'Boot',
+    QK_BOOT: 'Boot', KC_MPLY: '⏯', KC_MNXT: '⏭', KC_MPRV: '⏮', KC_PSCR: 'PrtSc', KC_SCRL: 'ScrLk',
+    KC_PAUS: 'Pause', KC_HOME: 'Home', KC_END: 'End', KC_NUM: 'Num',
   };
 
   function display(kc) {

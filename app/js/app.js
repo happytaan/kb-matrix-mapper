@@ -4,11 +4,20 @@
 
   const U = 54;                 // 1u のピクセル数 (ズーム 100%)
   const PAD = 0.5;              // 盤面の余白 (u)
+  const PAD_TOP = 1.3;          // 上の余白 (u): 案内バナーとキーが重ならないように
   const STORAGE_KEY = 'kbmm.project.v1';
-  const WIDTHS = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.75, 6.25];
+  const WIDTHS = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.75, 3, 6.25, 7];
+  const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
 
   const $ = (s) => document.querySelector(s);
-  const KC = window.Keycodes, KLE = window.KLE, Matrix = window.Matrix, Ex = window.Exporters;
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+  const KC = window.Keycodes, KLE = window.KLE, Matrix = window.Matrix, Ex = window.Exporters, Flash = window.Flash;
+  const icon = window.Icons.icon;
+  const desktop = window.kbmmDesktop || null;
+  const ls = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* noop */ } },
+  };
 
   // ---------------------------------------------------------------- 状態
   let project = loadStored() || newProject();
@@ -22,6 +31,12 @@
   let pendingHello = null;
   let helloTimer = null;
   let drag = null;
+  let step = ls.get('kbmm.step', 0) || (project.keys.length ? 4 : 1);
+  let maxStep = Math.max(ls.get('kbmm.maxStep', 1), step);
+  let tab = 'matrix';
+  let highlight = null;         // マトリクス表示で行 / 列にマウスを乗せたとき {kind, index}
+  let flashBusy = false;
+  let expectProbeUntil = 0;     // KBProbe を書き込んだ直後: 現れたボードに自動接続する
 
   function randomUid() {
     const a = new Uint8Array(8);
@@ -37,16 +52,17 @@
 
   function newProject() {
     return {
-      app: 'kb-matrix-mapper', version: 1,
+      app: 'kb-matrix-mapper', version: 2,
       meta: {
         name: 'My Keyboard', manufacturer: 'Handwired', maintainer: '', vid: '0xFEED', pid: randomPid(),
-        target: 'promicro', swap: false, vialUid: randomUid(),
+        target: 'promicro', swap: false, vialUid: randomUid(), order: 'detect', manualRows: null, manualCols: null,
       },
       mcu: null,
       pins: [],
       keys: [],
       cursor: { x: 0, y: 0 },
       nextId: 1,
+      detectSeq: 0,
     };
   }
 
@@ -64,6 +80,7 @@
     p.keys = (p.keys || []).map((k) => Object.assign({ w: 1, h: 1, r: 0, rx: 0, ry: 0, kc: 'KC_NO', pins: null, dirs: {} }, k));
     p.cursor = p.cursor || { x: 0, y: 0 };
     p.nextId = Math.max(p.nextId || 1, ...p.keys.map((k) => k.id + 1), 1);
+    p.detectSeq = Math.max(p.detectSeq || 0, ...p.keys.map((k) => k.detect || 0), 0);
     p.app = 'kb-matrix-mapper';
     return p;
   }
@@ -134,22 +151,15 @@
     t.textContent = text;
     t.hidden = false;
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => { t.hidden = true; }, ms || 2600);
+    toast._t = setTimeout(() => { t.hidden = true; }, ms || 2800);
   }
 
-  function log(line, cls) {
+  function log(line) {
     const el = $('#log');
     const at = new Date().toTimeString().slice(0, 8);
     el.textContent += at + ' ' + line + '\n';
     if (el.textContent.length > 20000) el.textContent = el.textContent.slice(-15000);
     el.scrollTop = el.scrollHeight;
-    if (cls) { /* 予約 */ }
-  }
-
-  function setStatus(text, cls) {
-    const el = $('#connStatus');
-    el.textContent = text;
-    el.className = 'status' + (cls ? ' ' + cls : '');
   }
 
   function setLastEvent(html) {
@@ -159,6 +169,143 @@
     void el.offsetWidth;
     el.classList.add('flash');
   }
+
+  // ---------------------------------------------------------------- 手順 (ステップ)
+  const STEP_TAB = { 3: 'matrix', 4: 'key', 5: 'key' };
+
+  function goStep(n) {
+    n = Math.max(1, Math.min(6, n));
+    const prev = step;
+    step = n;
+    maxStep = Math.max(maxStep, n);
+    ls.set('kbmm.step', step);
+    ls.set('kbmm.maxStep', maxStep);
+    $$('.pane').forEach((p) => p.classList.toggle('active', +p.dataset.step === n));
+    if (STEP_TAB[n] && prev !== n) setTab(STEP_TAB[n]);
+    if (n === 5 && prev !== 5) setLearn(true);
+    if (n !== 5 && learnMode) setLearn(false);
+    if (n === 6) { fillMetaForm(); renderQmkBox(); }
+    renderStepper();
+    renderGuide();
+    renderBanner();
+    renderBoard();
+  }
+
+  function stepDone(n) {
+    const assigned = project.keys.filter((k) => k.pins);
+    if (n === 1) return project.pins.length > 0 || !!(device && device.ready);
+    if (n === 2) return !!(device && device.ready);
+    if (n === 3) return assigned.length > 0;
+    if (n === 4) return assigned.length > 0 && maxStep >= 5;
+    if (n === 5) return assigned.length > 0 && assigned.every((k) => k.kc && k.kc !== 'KC_NO');
+    return false;
+  }
+
+  function renderStepper() {
+    $$('.st').forEach((b) => {
+      const n = +b.dataset.step;
+      const done = n !== step && stepDone(n);
+      b.classList.toggle('active', n === step);
+      b.classList.toggle('done', done);
+      b.querySelector('.st-num').innerHTML = done ? icon('check') : String(n);
+    });
+  }
+
+  function setTab(t) {
+    tab = t;
+    $$('.tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+    $$('.tab-body').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+  }
+
+  function renderBanner() {
+    const el = $('#banner');
+    let ic = 'info', text = '', cls = '';
+    const ready = device && device.ready;
+    const n = project.keys.filter((k) => k.pins).length;
+    if (learnMode) {
+      const k = singleSelected();
+      cls = 'learn'; ic = 'keyboard';
+      text = k ? '選択中のキーに設定するキーを、PC のキーボードで押してください' : '設定するキーをクリックで選んでください';
+    } else if (step === 1) { ic = 'bolt'; text = 'マイコンに KBProbe を書き込みます (左のパネル)'; }
+    else if (step === 2) { ic = 'usb'; text = ready ? '接続しました。スイッチを押してみましょう' : 'キーボードを USB でつないで「接続」を押してください'; }
+    else if (step === 3) {
+      ic = 'keyboard';
+      if (!ready) text = 'キーボードが接続されていません (STEP 2)';
+      else if (singleSelected() && !singleSelected().pins) text = '選択中の点線のキーに割り当てるスイッチを押してください';
+      else text = n ? n + ' 個のキーを記録しました。続けて押してください' : 'スイッチを左上から順に 1 つずつ押してください';
+    } else if (step === 4) { ic = 'pointer'; text = 'キーをドラッグして、実際の位置・大きさに合わせます'; }
+    else if (step === 5) { ic = 'keyboard'; text = 'キーを選んで、右の「キー」タブでキーコードを入力できます'; }
+    else if (step === 6) { ic = 'sparkles'; text = 'キーボード名などを入力して書き出します'; }
+    el.className = 'banner' + (cls ? ' ' + cls : '');
+    el.innerHTML = icon(ic) + '<span>' + esc(text) + '</span>';
+  }
+
+  function renderGuide() {
+    const inf = inference;
+    const assigned = project.keys.filter((k) => k.pins);
+    $('#statKeys').textContent = assigned.length;
+    $('#statMatrix').textContent = inf.mode === 'matrix' ? inf.rows.length + '×' + inf.cols.length : inf.mode === 'direct' ? '直結' : '—';
+    $('#statDiode').textContent = inf.mode !== 'matrix' ? '—' : inf.hasDiodes === false ? 'なし' : inf.diode === 'COL2ROW' ? 'C→R' : 'R→C';
+    $('#statDiode').title = inf.mode === 'matrix' ? inf.diode : '';
+    const withKc = assigned.filter((k) => k.kc && k.kc !== 'KC_NO').length;
+    $('#kcCount').textContent = withKc + ' / ' + assigned.length;
+    $('#kcBar').style.width = assigned.length ? (withKc / assigned.length * 100) + '%' : '0';
+    const mm = $('#miniMatrix');
+    if (inf.mode === 'matrix' || inf.mode === 'direct') {
+      mm.innerHTML = '<div class="callout">' +
+        (inf.mode === 'matrix'
+          ? 'マトリクス: <b>' + inf.rows.length + ' 行 × ' + inf.cols.length + ' 列</b> (' + esc(inf.diode) + ')'
+          : '直結: <b>' + inf.cols.length + ' ピン</b>') +
+        '<br>行・列の番号は<b>ピンが反応した順</b>に付けています。変えるときは <button class="link" data-tabgo="matrix">マトリクス</button> タブで。</div>';
+    } else mm.innerHTML = '';
+    $('#demoPanel').hidden = !(device && device.kind === 'demo');
+  }
+
+  // ---------------------------------------------------------------- 接続の表示
+  function setConn(state, title, detail) {
+    const pill = $('#connPill');
+    pill.className = 'pill' + (state && state !== 'none' ? ' ' + state : '');
+    pill.querySelector('span').textContent = title;
+    pill.title = detail || title;
+    const card = $('#connCard');
+    card.className = 'conn-card' + (state && state !== 'none' ? ' ' + state : '');
+    $('#connTitle').textContent = title;
+    $('#connStatus').textContent = detail || '';
+    $('#btnDisconnect').hidden = !device;
+    $('#btnConnect').innerHTML = icon('plug') + (device ? '別のキーボードに接続' : '接続');
+    $('#btnConnect').classList.toggle('primary', !device);
+  }
+
+  // ---------------------------------------------------------------- USB デバイスの判別
+  const VENDORS = {
+    0x2341: 'Arduino', 0x2A03: 'Arduino', 0x1B4F: 'SparkFun', 0x2E8A: 'Raspberry Pi (RP2040)', 0x239A: 'Adafruit',
+    0x1A86: 'CH340 USB シリアル', 0x0403: 'FTDI USB シリアル', 0x10C4: 'CP210x USB シリアル',
+  };
+  const PROBE_VIDS = new Set([0x2341, 0x2A03, 0x1B4F, 0x2E8A, 0x239A]);
+  // Pro Micro 等の書き込み待ち (Caterina ブートローダー)
+  const BOOTLOADERS = new Set(['2341:0036', '2341:0037', '2A03:0036', '2A03:0037', '1B4F:9203', '1B4F:9205', '239A:000C', '239A:000D', '239A:000E']);
+  const BOOT_VENDORS = [0x2341, 0x2A03, 0x1B4F, 0x239A];
+
+  function usbId(v) {
+    if (typeof v === 'number') return v;
+    if (v == null || v === '') return null;
+    const s = String(v).trim();
+    const n = /^0x/i.test(s) ? parseInt(s, 16) : parseInt(s, 10);
+    return isFinite(n) ? n : null;
+  }
+  function hexId(n) { return n == null ? '????' : n.toString(16).toUpperCase().padStart(4, '0'); }
+  function isBootloader(vid, pid) { return vid != null && BOOTLOADERS.has(hexId(vid) + ':' + hexId(pid)); }
+  function portIds(port) { const i = port && port.getInfo ? port.getInfo() : {}; return { vid: i.usbVendorId, pid: i.usbProductId }; }
+  function probeKey(vid, pid) { return vid == null ? '' : hexId(vid) + ':' + hexId(pid); }
+  function knownProbes() { return ls.get('kbmm.knownProbes', []); }
+  function rememberProbe(info) {
+    const k = probeKey(info.usbVendorId, info.usbProductId);
+    if (!k) return;
+    const list = knownProbes();
+    if (!list.includes(k)) { list.push(k); ls.set('kbmm.knownProbes', list.slice(-10)); }
+  }
+  function isKnownProbe(port) { const i = portIds(port); return knownProbes().includes(probeKey(i.vid, i.pid)); }
+  function isLikelyProbe(port) { const i = portIds(port); return i.vid != null && PROBE_VIDS.has(i.vid) && !isBootloader(i.vid, i.pid); }
 
   // ---------------------------------------------------------------- デバイス
   let connectQueue = Promise.resolve();
@@ -178,19 +325,21 @@
         return; // ユーザーがキャンセル (今の接続はそのまま)
       }
     }
+    if (device && device.port === port && device.ready) return;
     if (device) await device.close();
-    const info = port.getInfo ? port.getInfo() : {};
-    if (isBootloader(info.usbVendorId, info.usbProductId)) {
-      setStatus('選んだのはブートローダー (書き込み待ち) のポートです。数秒で消えるため接続できません。' +
-        'KBProbe を書き込んだあと USB を挿し直し、「KBProbe の候補」と表示されるポートを選んでください。', 'err');
-      log('ブートローダーのポートが選ばれたため接続しませんでした (USB ' + hexId(info.usbVendorId) + ':' + hexId(info.usbProductId) + ')');
+    const i = portIds(port);
+    if (isBootloader(i.vid, i.pid)) {
+      setConn('err', 'ブートローダーです', '選んだのは書き込み待ち (ブートローダー) のポートです。数秒で消えるため接続できません。' +
+        'KBProbe を書き込んだあと USB を挿し直し、「KBProbe の候補」と表示されるポートを選んでください。');
+      log('ブートローダーのポートが選ばれたため接続しませんでした (USB ' + hexId(i.vid) + ':' + hexId(i.pid) + ')');
       return;
     }
     const dev = new window.Devices.SerialDevice(port, onDeviceLine, () => onDeviceClosed(dev));
+    setConn('wait', '接続しています…', '');
     try {
       await dev.open();
     } catch (e) {
-      setStatus(openErrorMessage(e), 'err');
+      setConn('err', 'ポートを開けませんでした', openErrorMessage(e));
       log('ポートを開けませんでした: ' + (e && e.name) + ': ' + (e && e.message));
       return;
     }
@@ -204,14 +353,13 @@
     if (name === 'InvalidStateError') {
       msg = 'このポートは既に開かれています。「切断」を押してから、もう一度接続してください。';
     } else if (name === 'NetworkError') {
-      msg = 'ポートを開けませんでした。他のアプリがこのポートを使っている可能性があります。' +
-        'Arduino IDE のシリアルモニタや、別のタブ・ウィンドウで開いているこのアプリ (ブラウザ版とデスクトップ版の同時使用を含む) を閉じ、' +
-        'USB を挿し直してからもう一度接続してください。';
-      if (isLinux) msg += ' Linux では、ユーザーが dialout グループに入っている必要があります (sudo usermod -aG dialout $USER を実行して再ログイン)。';
+      msg = '他のアプリがこのポートを使っている可能性があります。Arduino IDE のシリアルモニタや、別のウィンドウで開いているこのアプリ ' +
+        '(ブラウザ版とデスクトップ版の同時使用を含む) を閉じ、USB を挿し直してからもう一度接続してください。';
+      if (isLinux) msg += ' Linux では dialout グループへの追加 (sudo usermod -aG dialout $USER → 再ログイン) が必要です。';
     } else if (name === 'SecurityError' || name === 'NotAllowedError') {
       msg = 'このポートを使う許可がありません。もう一度「接続」からポートを選び直してください。';
     } else {
-      msg = 'ポートを開けませんでした。USB を挿し直してから、もう一度接続してください。';
+      msg = 'USB を挿し直してから、もう一度接続してください。';
     }
     return msg + ' [' + name + ': ' + ((e && e.message) || '') + ']';
   }
@@ -222,34 +370,32 @@
     attachDevice(dev);
     await dev.open();
     buildDemoGrid(dev);
+    renderGuide();
   }
 
   function attachDevice(dev) {
     device = dev;
     pressed.clear();
     const i = dev.info || {};
-    const ids = i.usbVendorId != null
-      ? ' (USB ' + Ex.hex4(i.usbVendorId) + ':' + Ex.hex4(i.usbProductId) + ')' : '';
-    setStatus((dev.kind === 'demo' ? 'デモデバイス' : 'シリアルポート') + 'に接続しました' + ids + '。応答を待っています…');
-    $('#btnDisconnect').hidden = false;
-    $('#demoPanel').hidden = dev.kind !== 'demo';
+    const ids = i.usbVendorId != null ? 'USB ' + hexId(i.usbVendorId) + ':' + hexId(i.usbProductId) : '';
+    setConn('wait', dev.kind === 'demo' ? 'デモ' : '応答を待っています…', (dev.kind === 'demo' ? 'デモデバイス' : 'シリアルポート' + (ids ? ' (' + ids + ')' : '')) + 'を開きました。KBProbe の応答を待っています…');
     log('--- 接続 ' + (dev.kind === 'demo' ? '(デモ)' : ids));
     let tries = 0;
     clearInterval(helloTimer);
     if (dev.kind === 'serial') {
       dev.write('?\n');
       helloTimer = setInterval(() => {
-        if (device !== dev) { clearInterval(helloTimer); return; }
-        if (dev.ready) { clearInterval(helloTimer); return; }
+        if (device !== dev || dev.ready) { clearInterval(helloTimer); return; }
         tries++;
         if (tries >= 4) {
           clearInterval(helloTimer);
-          setStatus('応答がありません。KBProbe ファームウェアが書き込まれているか、正しいポートを選んだか確認してください。', 'err');
+          setConn('err', '応答がありません', 'ポートは開けましたが KBProbe から応答がありません。KBProbe が書き込まれているか、正しいポートを選んだか確認してください (STEP 1 で書き込めます)。');
           return;
         }
         dev.write('?\n');
       }, 1200);
     }
+    renderGuide();
   }
 
   function onDeviceClosed(dev) {
@@ -257,9 +403,7 @@
     device = null;
     pressed.clear();
     clearInterval(helloTimer);
-    $('#btnDisconnect').hidden = true;
-    $('#demoPanel').hidden = true;
-    setStatus('切断されました');
+    setConn('none', '未接続', flashBusy ? '書き込みのため切断しました' : '切断されました。キーボードを USB でつないで「接続」を押してください。');
     log('--- 切断');
     refresh();
   }
@@ -279,7 +423,7 @@
         if (pendingHello) pendingHello.ignored.push(+parts[1]);
         break;
       case 'READY':
-        if (pendingHello) applyHello(pendingHello);
+        if (pendingHello && device) applyHello(pendingHello);
         pendingHello = null;
         break;
       case 'D':
@@ -298,6 +442,7 @@
   }
 
   function applyHello(h) {
+    const first = !device.ready;
     device.ready = true;
     const samePins = project.pins.length === h.pins.length &&
       project.pins.every((p, i) => p.qmk === h.pins[i].qmk && p.idx === h.pins[i].idx);
@@ -313,9 +458,15 @@
     if (h.mcu === 'RP2040' && project.meta.target !== 'rp2040') project.meta.target = 'rp2040';
     if (h.mcu === 'ATMEGA32U4' && project.meta.target === 'rp2040') project.meta.target = 'promicro';
     h.ignored.forEach((i) => log('ピン ' + pinText(i) + ' は起動時から LOW のため除外されています'));
-    setStatus('接続中: KBProbe (' + h.mcu + ', ピン ' + h.pins.length + ' 本)。スイッチを押してください。', 'ok');
+    if (device.kind === 'serial') rememberProbe(device.info || {});
+    const mcuName = h.mcu === 'ATMEGA32U4' ? 'ATmega32U4' : h.mcu;
+    setConn('ok', device.kind === 'demo' ? 'デモに接続中' : 'KBProbe に接続中',
+      (device.kind === 'demo' ? 'デモ (仮想キーボード 4×12)' : mcuName) + ' / 使えるピン ' + h.pins.length + ' 本');
     fillMetaForm();
     refresh();
+    if (first && step <= 2) {
+      setTimeout(() => { if (step <= 2) goStep(3); }, 700);
+    }
   }
 
   function handleSwitch(down, out, inp) {
@@ -344,7 +495,7 @@
         toast('このスイッチは既に別のキーに割り当て済みです。割り当て直すには、そのキーで「割当解除」してください。', 4000);
         selection = new Set([key.id]);
       }
-      setLastEvent('既存のキー: ' + esc(KC.display(key.kc) || '(未設定)') + '<br>' + esc(desc));
+      setLastEvent('登録済みのキー <b>' + esc(KC.display(key.kc) || '') + '</b><br><span class="muted">' + esc(desc) + '</span>');
       refresh();
       return;
     }
@@ -354,19 +505,20 @@
       pushUndo();
       target.pins = pins;
       target.dirs = { [dir]: true };
+      target.detect = ++project.detectSeq;
       const next = nextKey(target, (k) => !k.pins);
       selection = new Set(next ? [next.id] : []);
-      setLastEvent('割り当てました<br>' + esc(desc));
+      setLastEvent('<b>割り当てました</b><br><span class="muted">' + esc(desc) + '</span>');
     } else if ($('#optAutoAdd').checked) {
       pushUndo();
       const c = project.cursor;
-      key = makeKey(c.x, c.y, { pins: pins, dirs: { [dir]: true } });
+      key = makeKey(c.x, c.y, { pins: pins, dirs: { [dir]: true }, detect: ++project.detectSeq });
       c.x = rnd(c.x + key.w);
       selection = new Set();
-      setLastEvent('新しいキーを追加 (' + project.keys.filter((k) => k.pins).length + ' 個目)<br>' + esc(desc));
+      setLastEvent('<b>' + project.keys.filter((k) => k.pins).length + ' 個目</b> のキーを追加<br><span class="muted">' + esc(desc) + '</span>');
       scrollIntoView(key);
     } else {
-      setLastEvent('未割り当てのスイッチ<br>' + esc(desc) + '<br><span class="muted">キーを選択してから押すと割り当てられます</span>');
+      setLastEvent('未割り当てのスイッチ<br><span class="muted">' + esc(desc) + ' — キーを選択してから押すと割り当てられます</span>');
     }
     refresh();
   }
@@ -413,13 +565,21 @@
   }
 
   // ---------------------------------------------------------------- 描画
+  function inferOpts() {
+    const m = project.meta;
+    return { swap: m.swap, order: m.order || 'detect', manualRows: m.manualRows || [], manualCols: m.manualCols || [] };
+  }
+
   function refresh() {
-    inference = Matrix.infer(project.keys, { swap: project.meta.swap });
+    inference = Matrix.infer(project.keys, inferOpts());
     renderBoard();
     renderProps();
     renderMatrix();
     renderPins();
     renderStatus();
+    renderGuide();
+    renderStepper();
+    renderBanner();
     scheduleSave();
   }
 
@@ -431,10 +591,9 @@
   }
 
   function bounds() {
-    let x2 = 16, y2 = 6;
+    let x2 = 15, y2 = 5;
     project.keys.forEach((k) => {
-      const pts = corners(k);
-      pts.forEach((p) => { x2 = Math.max(x2, p[0]); y2 = Math.max(y2, p[1]); });
+      corners(k).forEach((p) => { x2 = Math.max(x2, p[0]); y2 = Math.max(y2, p[1]); });
     });
     x2 = Math.max(x2, project.cursor.x + 2);
     y2 = Math.max(y2, project.cursor.y + 2);
@@ -458,58 +617,72 @@
     return el;
   }
 
+  function gradient(defs, id, c1, c2) {
+    const g = svgEl('linearGradient', { id: id, x1: 0, y1: 0, x2: 0, y2: 1 }, defs);
+    svgEl('stop', { offset: 0, 'stop-color': c1 }, g);
+    svgEl('stop', { offset: 1, 'stop-color': c2 }, g);
+  }
+
   function renderBoard() {
     const svg = $('#board');
     const b = bounds();
     const s = U * zoom;
-    svg.setAttribute('width', (b.w + PAD) * s);
-    svg.setAttribute('height', (b.h + PAD) * s);
-    svg.setAttribute('viewBox', [-PAD * U, -PAD * U, (b.w + PAD) * U, (b.h + PAD) * U].join(' '));
+    // 盤面は表示領域いっぱいに広げる (余白をクリックして次の位置を指定できるように)
+    const wrap = $('#canvasWrap');
+    const minW = ((wrap.clientWidth || 800) - 2) / s, minH = ((wrap.clientHeight || 600) - 2) / s;
+    const W = Math.max(b.w + PAD, minW), H = Math.max(b.h + PAD_TOP, minH);
+    svg.setAttribute('width', W * s);
+    svg.setAttribute('height', H * s);
+    svg.setAttribute('viewBox', [-PAD * U, -PAD_TOP * U, W * U, H * U].join(' '));
     svg.innerHTML = '';
 
-    // 方眼
     const defs = svgEl('defs', {}, svg);
-    const pat = svgEl('pattern', { id: 'grid', width: U, height: U, patternUnits: 'userSpaceOnUse' }, defs);
-    svgEl('path', { d: 'M ' + U + ' 0 L 0 0 0 ' + U, fill: 'none', stroke: '#e5e7eb', 'stroke-width': 1 }, pat);
-    svgEl('rect', { x: -PAD * U, y: -PAD * U, width: (b.w + PAD) * U, height: (b.h + PAD) * U, fill: 'url(#grid)' }, svg);
-
-    if (!project.keys.length) {
-      const t = svgEl('text', { x: 0.2 * U, y: 2.2 * U, class: 'empty-text' }, svg);
-      t.textContent = device && device.ready
-        ? 'キーボードのスイッチを 1 つずつ押してください。押した順にキーが並びます。'
-        : '左の「接続」からキーボードに接続するか、「デモで試す」を押してください。';
-    }
+    const pat = svgEl('pattern', { id: 'grid', width: U / 4, height: U / 4, patternUnits: 'userSpaceOnUse' }, defs);
+    svgEl('circle', { cx: 0, cy: 0, r: 0.7, class: 'grid-dot', opacity: 0.5 }, pat);
+    const pat2 = svgEl('pattern', { id: 'grid1', width: U, height: U, patternUnits: 'userSpaceOnUse' }, defs);
+    svgEl('circle', { cx: 0, cy: 0, r: 1.6, class: 'grid-dot' }, pat2);
+    gradient(defs, 'capSide', '#c9d0dc', '#8e98aa');
+    gradient(defs, 'capTop', '#ffffff', '#e2e7ef');
+    gradient(defs, 'capHot', '#fff8dc', '#fcd34d');
+    svgEl('rect', { x: -PAD * U, y: -PAD_TOP * U, width: W * U, height: H * U, fill: 'url(#grid)' }, svg);
+    svgEl('rect', { x: -PAD * U, y: -PAD_TOP * U, width: W * U, height: H * U, fill: 'url(#grid1)' }, svg);
 
     const reversed = new Set(inference.reversedKeys || []);
     project.keys.forEach((k) => {
+      const pos = inference.pos[k.id];
       const cls = ['key'];
       if (!k.pins) cls.push('unassigned');
       if (k.pins && pressed.has(pairKey(k.pins))) cls.push('pressed');
       if (selection.has(k.id)) cls.push('selected');
       if (reversed.has(k.id)) cls.push('reversed');
+      if (highlight && pos) {
+        if (highlight.kind === 'row' && pos[0] === highlight.index) cls.push('hl-row');
+        if (highlight.kind === 'col' && pos[1] === highlight.index) cls.push('hl-col');
+      }
       const g = svgEl('g', { class: cls.join(' '), 'data-id': k.id }, svg);
       if (k.r) g.setAttribute('transform', 'rotate(' + k.r + ' ' + k.rx * U + ' ' + k.ry * U + ')');
       const x = k.x * U, y = k.y * U, w = k.w * U, h = k.h * U;
-      svgEl('rect', { class: 'cap', x: x + 1, y: y + 1, width: w - 2, height: h - 2, rx: 5 }, g);
-      svgEl('rect', { class: 'top', x: x + 6, y: y + 4, width: w - 12, height: h - 12, rx: 4 }, g);
-      const main = svgEl('text', { class: 'kc', x: x + 9, y: y + 21 }, g);
+      svgEl('rect', { class: 'cap', x: x + 1.5, y: y + 1.5, width: w - 3, height: h - 3, rx: 7 }, g);
+      svgEl('rect', { class: 'top', x: x + 6, y: y + 4, width: w - 12, height: h - 13, rx: 5 }, g);
+      const main = svgEl('text', { class: 'kc', x: x + 11, y: y + 21 }, g);
       main.textContent = KC.display(k.kc) || (k.label ? k.label.split('\n').filter(Boolean).pop() : '');
-      const sub = svgEl('text', { class: 'sub', x: x + 9, y: y + h - 12 }, g);
-      const pos = inference.pos[k.id];
+      const sub = svgEl('text', { class: 'sub', x: x + 11, y: y + h - 15 }, g);
       if (!k.pins) sub.textContent = '未割当';
       else if (pos) sub.textContent = inference.mode === 'direct' ? 'D' + pos[1] : pos[0] + ',' + pos[1];
       else sub.textContent = pinText(k.pins[0]) + '-' + pinText(k.pins[1]);
+      if (reversed.has(k.id)) svgEl('circle', { class: 'rev-dot', cx: x + w - 12, cy: y + 11, r: 3.5 }, g);
       const title = svgEl('title', {}, g);
       title.textContent = k.pins
-        ? pinLongText(k.pins[0]) + ' ─ ' + pinLongText(k.pins[1]) + (pos ? '  [行 ' + pos[0] + ', 列 ' + pos[1] + ']' : '')
-        : 'スイッチ未割り当て';
+        ? pinLongText(k.pins[0]) + ' ─ ' + pinLongText(k.pins[1]) + (pos ? '  [行 ' + pos[0] + ', 列 ' + pos[1] + ']' : '') +
+          (reversed.has(k.id) ? '\nダイオードが逆向きの可能性があります' : '')
+        : 'スイッチ未割り当て (選択してからスイッチを押すと割り当てられます)';
     });
 
     // 次のキーの追加位置
-    if ($('#optAutoAdd').checked && !(singleSelected() && !singleSelected().pins)) {
+    if ($('#optAutoAdd').checked && step <= 3 && !(singleSelected() && !singleSelected().pins)) {
       const c = project.cursor;
-      svgEl('rect', { class: 'cursor-mark', x: c.x * U + 2, y: c.y * U + 2, width: U - 4, height: U - 4, rx: 5 }, svg);
-      const t = svgEl('text', { class: 'cursor-text', x: c.x * U + 8, y: c.y * U + U / 2 + 4 }, svg);
+      svgEl('rect', { class: 'cursor-mark', x: c.x * U + 2, y: c.y * U + 2, width: U - 4, height: U - 4, rx: 7 }, svg);
+      const t = svgEl('text', { class: 'cursor-text', x: c.x * U + U / 2, y: c.y * U + U / 2 + 4, 'text-anchor': 'middle' }, svg);
       t.textContent = '次';
     }
 
@@ -520,13 +693,23 @@
         width: Math.abs(drag.cur.x - drag.start.x) * U, height: Math.abs(drag.cur.y - drag.start.y) * U,
       }, svg);
     }
-    $('#cursorInfo').textContent = '次の位置: x=' + project.cursor.x + ', y=' + project.cursor.y;
+    renderEmpty();
+  }
+
+  function renderEmpty() {
+    const el = $('#emptyState');
+    if (project.keys.length) { el.hidden = true; return; }
+    el.hidden = false;
+    const ready = device && device.ready;
+    el.innerHTML = ready
+      ? '<div class="big-ico">' + icon('keyboard') + '</div><b>スイッチを押してください</b><span>押したスイッチが、ここに順番に並びます。左上のキーから順に押すときれいに並びます。</span>'
+      : '<div class="big-ico">' + icon('usb') + '</div><b>キーボードが接続されていません</b><span>左のパネルの手順に沿って、KBProbe の書き込みと接続をしてください。実機がない場合は「デモで試す」で体験できます。</span>';
   }
 
   function scrollIntoView(k) {
     const wrap = $('#canvasWrap');
     const s = U * zoom;
-    const px = (k.x + PAD) * s, py = (k.y + PAD) * s;
+    const px = (k.x + PAD) * s, py = (k.y + PAD_TOP) * s;
     if (px < wrap.scrollLeft || px + s > wrap.scrollLeft + wrap.clientWidth) wrap.scrollLeft = px - wrap.clientWidth / 2;
     if (py < wrap.scrollTop || py + s > wrap.scrollTop + wrap.clientHeight) wrap.scrollTop = py - wrap.clientHeight / 2;
   }
@@ -535,15 +718,15 @@
     const el = $('#props');
     const keys = selectedKeys();
     if (!keys.length) {
-      el.innerHTML = '<p class="hint">キーをクリックで選択 (Shift+クリック / ドラッグで複数選択)。<br>' +
-        'ドラッグで移動、矢印キーで 0.25u ずつ移動 (Shift で 1u)。Alt を押しながらドラッグで細かく移動。</p>';
+      el.innerHTML = '<div class="msg info">キーをクリックで選択します。<br>Shift+クリック / ドラッグで複数選択、ドラッグで移動、矢印キーで 0.25u ずつ移動 (Shift で 1u)。</div>';
       return;
     }
     if (keys.length > 1) {
-      el.innerHTML = '<p>' + keys.length + ' 個のキーを選択中</p>' +
-        '<div class="props-grid"><label>幅 W<input data-multi="w" type="number" step="0.25" min="0.25"></label>' +
+      el.innerHTML = '<div class="sel-head"><div class="sel-key">' + keys.length + '</div><div><b>' + keys.length + ' 個のキーを選択中</b><span>まとめて変更できます</span></div></div>' +
+        '<div class="props-grid" style="grid-template-columns:1fr 1fr"><label>幅 W<input data-multi="w" type="number" step="0.25" min="0.25"></label>' +
         '<label>高さ H<input data-multi="h" type="number" step="0.25" min="0.25"></label></div>' +
-        '<p class="hint">ツールバーの幅ボタン・回転ボタンもまとめて適用できます。</p>';
+        '<p class="hint">下のツールバーの幅・回転ボタンもまとめて適用できます。</p>' +
+        '<button class="btn small danger" id="propDelete">' + icon('trash') + '削除</button>';
       el.querySelectorAll('input[data-multi]').forEach((inp) => {
         inp.addEventListener('change', () => {
           const v = parseFloat(inp.value);
@@ -553,6 +736,7 @@
           refresh();
         });
       });
+      $('#propDelete').addEventListener('click', deleteSelected);
       return;
     }
     const k = keys[0];
@@ -563,17 +747,24 @@
     const field = (name, label, step) =>
       '<label>' + label + '<input data-prop="' + name + '" type="number" step="' + step + '" value="' + rnd(k[name]) + '"></label>';
     el.innerHTML =
+      '<div class="sel-head"><div class="sel-key">' + esc(KC.display(k.kc) || '') + '</div><div><b>' +
+      (pos ? (inference.mode === 'direct' ? '直結 ' + pos[1] : '行 ' + pos[0] + ' / 列 ' + pos[1]) : k.pins ? 'キー' : '未割り当てのキー') +
+      '</b><span>' + (k.pins ? esc(pinText(k.pins[0])) + ' ─ ' + esc(pinText(k.pins[1])) : '選択したままスイッチを押すと割り当て') + '</span></div></div>' +
+      '<label class="props-kc">キーコード<input data-prop="kc" list="kcList" value="' + esc(k.kc || '') + '" placeholder="KC_A" spellcheck="false"></label>' +
+      '<h4>位置と大きさ (u)</h4>' +
       '<div class="props-grid">' +
-      field('x', 'X', 0.25) + field('y', 'Y', 0.25) + field('w', '幅 W', 0.25) + field('h', '高さ H', 0.25) +
-      field('r', '回転°', 5) + field('rx', '中心 RX', 0.25) + field('ry', '中心 RY', 0.25) +
+      field('x', 'X', 0.25) + field('y', 'Y', 0.25) + field('w', '幅', 0.25) + field('h', '高さ', 0.25) +
+      field('r', '回転°', 5) + field('rx', '中心X', 0.25) + field('ry', '中心Y', 0.25) +
       '</div>' +
-      '<label class="props-kc">キーコード<input data-prop="kc" list="kcList" value="' + esc(k.kc || '') + '" placeholder="KC_A"></label>' +
+      '<h4>配線</h4>' +
       '<dl class="kv">' +
-      '<dt>配線</dt><dd>' + (k.pins ? esc(pinLongText(k.pins[0])) + ' ─ ' + esc(pinLongText(k.pins[1])) : '<span class="muted">未割り当て (選択したままスイッチを押す)</span>') + '</dd>' +
+      '<dt>ピン</dt><dd>' + (k.pins ? esc(pinLongText(k.pins[0])) + ' ─ ' + esc(pinLongText(k.pins[1])) : '<span class="muted">未割り当て</span>') + '</dd>' +
       (k.pins ? '<dt>検出</dt><dd>' + esc(dirText) + '</dd>' : '') +
-      (pos ? '<dt>マトリクス</dt><dd>行 ' + pos[0] + ' / 列 ' + pos[1] + '</dd>' : '') +
+      (k.detect ? '<dt>押した順</dt><dd>' + k.detect + ' 番目</dd>' : '') +
       (k.label ? '<dt>KLE 刻印</dt><dd>' + esc(k.label.replace(/\n/g, ' ')) + '</dd>' : '') +
-      '</dl>';
+      '</dl>' +
+      '<div class="row-btns">' + (k.pins ? '<button class="btn small" id="propUnassign">' + icon('unlink') + '割り当て解除</button>' : '') +
+      '<button class="btn small danger" id="propDelete">' + icon('trash') + '削除</button></div>';
     el.querySelectorAll('input[data-prop]').forEach((inp) => {
       inp.addEventListener('change', () => {
         const name = inp.dataset.prop;
@@ -588,6 +779,21 @@
         refresh();
       });
     });
+    const un = $('#propUnassign');
+    if (un) un.addEventListener('click', unassignSelected);
+    $('#propDelete').addEventListener('click', deleteSelected);
+  }
+
+  const ORDER_LABELS = {
+    detect: 'ピンが反応した順 (おすすめ)',
+    position: 'キーの位置順 (上から / 左から)',
+    pin: 'マイコンのピンの並び順',
+    manual: '手動で並べる',
+  };
+
+  function chip(p, role, index) {
+    return '<span class="pinchip role-' + role + '" data-hl="' + role + ':' + index + '" title="' + esc(pinLongText(p)) + '">' +
+      '<small>' + index + '</small>' + esc(pinText(p)) + '</span>';
   }
 
   function renderMatrix() {
@@ -596,22 +802,22 @@
     let html = '';
     inf.errors.forEach((e) => { html += '<div class="msg err">' + esc(e) + '</div>'; });
     if (inf.mode === 'empty') {
-      el.innerHTML = html + '<p class="hint">スイッチを押すと、行ピン・列ピン・ダイオードの向きを自動で判定します。</p>';
+      el.innerHTML = html + '<div class="msg info">スイッチを押すと、行ピン・列ピン・ダイオードの向きを自動で判定します。</div>';
       return;
     }
+    const m = project.meta;
     if (inf.mode === 'direct') {
       html += '<dl class="matrix-summary"><dt>配線方式</dt><dd>直結 (各スイッチ ─ GND)</dd>' +
-        '<dt>マトリクス</dt><dd>1 × ' + inf.cols.length + '</dd>' +
-        '<dt>ピン</dt><dd>' + inf.cols.map((p) => '<span class="pinchip">' + esc(pinText(p)) + '</span>').join('') + '</dd></dl>';
+        '<dt>ピン数</dt><dd><span class="big-dim">' + inf.cols.length + '</span></dd>' +
+        '<dt>ピン</dt><dd>' + inf.cols.map((p, i) => chip(p, 'col', i)).join('') + '</dd></dl>';
     } else if (inf.mode === 'matrix') {
       const diodeText = inf.hasDiodes === false ? 'なし' : inf.diode + (inf.hasDiodes === 'mixed' ? ' (一部なし)' : '');
       html += '<dl class="matrix-summary">' +
-        '<dt>マトリクス</dt><dd><b>' + inf.rows.length + ' 行 × ' + inf.cols.length + ' 列</b></dd>' +
+        '<dt>大きさ</dt><dd><span class="big-dim">' + inf.rows.length + ' × ' + inf.cols.length + '</span><span class="muted">&nbsp;行 × 列</span></dd>' +
         '<dt>ダイオード</dt><dd>' + esc(diodeText) + '</dd>' +
-        '<dt>行ピン</dt><dd>' + inf.rows.map((p) => '<span class="pinchip role-row">' + esc(pinText(p)) + '</span>').join('') + '</dd>' +
-        '<dt>列ピン</dt><dd>' + inf.cols.map((p) => '<span class="pinchip role-col">' + esc(pinText(p)) + '</span>').join('') + '</dd>' +
+        '<dt>行ピン</dt><dd>' + inf.rows.map((p, i) => chip(p, 'row', i)).join('') + '</dd>' +
+        '<dt>列ピン</dt><dd>' + inf.cols.map((p, i) => chip(p, 'col', i)).join('') + '</dd>' +
         '</dl>';
-      // 表
       const cell = {};
       project.keys.forEach((k) => { const p = inf.pos[k.id]; if (p) cell[p[0] + ',' + p[1]] = k; });
       html += '<div class="mtable-wrap"><table class="mtable"><tr><th></th>' +
@@ -626,23 +832,62 @@
         html += '</tr>';
       });
       html += '</table></div>';
-      html += '<label class="check"><input type="checkbox" id="optSwap"' + (project.meta.swap ? ' checked' : '') + '> 行と列を入れ替える</label>' +
-        '<p class="hint">行・列はキーの位置から自動で判断しています。逆になっている場合はチェックしてください (ダイオード方向も入れ替わります)。</p>';
+    }
+
+    html += '<h4>行・列の番号の付け方</h4><select id="optOrder">' +
+      Object.keys(ORDER_LABELS).map((o) => '<option value="' + o + '"' + ((m.order || 'detect') === o ? ' selected' : '') + '>' + ORDER_LABELS[o] + '</option>').join('') +
+      '</select>';
+    if ((m.order || 'detect') === 'detect') {
+      html += '<p class="hint">ピンが最初に反応した順に 0, 1, 2… と番号を付けます。キーを動かしても番号は変わりません。</p>';
+    }
+    if (m.order === 'manual') {
+      const list = (pins, role) => '<div class="order-list' + (role === 'col' ? ' cols' : '') + '">' + pins.map((p, i) =>
+        '<span class="order-item"><b>' + i + '</b>' + esc(pinText(p)) +
+        '<button data-move="' + role + ':' + i + ':-1"' + (i === 0 ? ' disabled' : '') + '>' + (role === 'col' ? '◀' : '▲') + '</button>' +
+        '<button data-move="' + role + ':' + i + ':1"' + (i === pins.length - 1 ? ' disabled' : '') + '>' + (role === 'col' ? '▶' : '▼') + '</button></span>').join('') + '</div>';
+      if (inf.mode === 'matrix') html += '<p class="hint">行</p>' + list(inf.rows, 'row');
+      html += '<p class="hint">' + (inf.mode === 'direct' ? 'ピン' : '列') + '</p>' + list(inf.cols, 'col');
+    }
+    if (inf.mode === 'matrix') {
+      html += '<label class="switch small" style="margin-top:14px"><input type="checkbox" id="optSwap"' + (m.swap ? ' checked' : '') + '><i></i> 行と列を入れ替える</label>' +
+        '<p class="hint">ピンの数が少ない方を行にしています。逆の場合はオンにしてください (ダイオード方向も入れ替わります)。</p>';
     }
     inf.warnings.forEach((w) => { html += '<div class="msg warn">' + esc(w) + '</div>'; });
     el.innerHTML = html;
+
     const sw = $('#optSwap');
-    if (sw) sw.addEventListener('change', () => { project.meta.swap = sw.checked; refresh(); });
+    if (sw) sw.addEventListener('change', () => {
+      m.swap = sw.checked;
+      if (m.order === 'manual') { m.manualRows = null; m.manualCols = null; refresh(); m.manualRows = inference.rows.slice(); m.manualCols = inference.cols.slice(); }
+      refresh();
+    });
+    $('#optOrder').addEventListener('change', (e) => {
+      if (e.target.value === 'manual') { m.manualRows = inference.rows.slice(); m.manualCols = inference.cols.slice(); }
+      m.order = e.target.value;
+      refresh();
+    });
+    el.querySelectorAll('[data-move]').forEach((b) => b.addEventListener('click', () => {
+      const [role, i, d] = b.dataset.move.split(':');
+      const arr = (role === 'row' ? inference.rows : inference.cols).slice();
+      const a = +i, c = a + (+d);
+      [arr[a], arr[c]] = [arr[c], arr[a]];
+      if (role === 'row') m.manualRows = arr; else m.manualCols = arr;
+      refresh();
+    }));
+    el.querySelectorAll('[data-hl]').forEach((c) => {
+      c.addEventListener('mouseenter', () => { const [kind, i] = c.dataset.hl.split(':'); highlight = { kind: kind, index: +i }; renderBoard(); });
+      c.addEventListener('mouseleave', () => { highlight = null; renderBoard(); });
+    });
   }
 
   function renderPins() {
     const el = $('#pinList');
-    if (!project.pins.length) { el.innerHTML = '<span class="muted">接続するとピンの一覧が表示されます</span>'; return; }
+    if (!project.pins.length) { el.innerHTML = '<div class="msg info">接続するとピンの一覧が表示されます</div>'; return; }
     const active = new Set();
     pressed.forEach((_, pk) => pk.split(':').forEach((p) => active.add(+p)));
     const used = new Set();
     project.keys.forEach((k) => { if (k.pins) k.pins.forEach((p) => used.add(p)); });
-    let html = '<table><tr><th>使用</th><th>シルク</th><th>QMK</th><th>役割</th><th>キー数</th></tr>';
+    let html = '<table><tr><th></th><th>シルク</th><th>QMK</th><th>役割</th><th>キー</th></tr>';
     project.pins.forEach((p) => {
       let role = '';
       if (p.idx in inference.rowOfPin) role = '<span class="role-row">行 ' + inference.rowOfPin[p.idx] + '</span>';
@@ -668,13 +913,19 @@
     const total = project.keys.length;
     const assigned = project.keys.filter((k) => k.pins).length;
     const withKc = project.keys.filter((k) => k.kc && k.kc !== 'KC_NO').length;
-    let s = 'キー ' + total + ' 個 / スイッチ割り当て済み ' + assigned + ' / キーコード設定済み ' + withKc;
-    if (inference.mode === 'matrix') s += ' / マトリクス ' + inference.rows.length + '×' + inference.cols.length + ' ' + inference.diode;
-    if (inference.mode === 'direct') s += ' / 直結 ' + inference.cols.length + ' ピン';
-    $('#statusbar').textContent = s;
+    const sep = '<i class="sep"></i>';
+    let s = '<span>キー <b>' + total + '</b></span>' + sep + '<span>割り当て済み <b>' + assigned + '</b></span>' + sep +
+      '<span>キーコード <b>' + withKc + '</b></span>';
+    if (inference.mode === 'matrix') s += sep + '<span>マトリクス <b>' + inference.rows.length + '×' + inference.cols.length + '</b> ' + inference.diode + '</span>';
+    if (inference.mode === 'direct') s += sep + '<span>直結 <b>' + inference.cols.length + '</b> ピン</span>';
+    if (step <= 3) s += sep + '<span>次の位置 <b>' + project.cursor.x + ', ' + project.cursor.y + '</b></span>';
+    $('#statusbar').innerHTML = s;
     $('#btnUndo').disabled = !undoStack.length;
     $('#btnRedo').disabled = !redoStack.length;
     $('#zoomLabel').textContent = Math.round(zoom * 100) + '%';
+    const sel = selectedKeys();
+    const ws = Array.from(new Set(sel.map((k) => k.w)));
+    $('#widthLabel').textContent = ws.length === 1 ? ws[0] + 'u' : '幅';
   }
 
   // ---------------------------------------------------------------- マウス操作
@@ -686,7 +937,7 @@
     return { x: p.x / U, y: p.y / U };
   }
 
-  function snap(v, step) { return Math.round(v / step) * step; }
+  function snap(v, s) { return Math.round(v / s) * s; }
 
   function initBoardEvents() {
     const svg = $('#board');
@@ -713,14 +964,15 @@
       svg.setPointerCapture(e.pointerId);
       renderBoard();
       renderProps();
+      renderBanner();
     });
 
     svg.addEventListener('pointermove', (e) => {
       if (!drag) return;
       const pt = toUnits(e);
       if (drag.type === 'move') {
-        const step = e.altKey ? 0.05 : 0.25;
-        const dx = snap(pt.x - drag.start.x, step), dy = snap(pt.y - drag.start.y, step);
+        const st = e.altKey ? 0.05 : 0.25;
+        const dx = snap(pt.x - drag.start.x, st), dy = snap(pt.y - drag.start.y, st);
         if (!drag.moved) {
           if (Math.abs(pt.x - drag.start.x) < 0.15 && Math.abs(pt.y - drag.start.y) < 0.15) return;
           pushUndo();
@@ -767,10 +1019,12 @@
     svg.addEventListener('pointercancel', end);
     svg.addEventListener('dblclick', (e) => {
       if (e.target.closest('.key')) {
+        setTab('key');
         const inp = document.querySelector('#props input[data-prop="kc"]');
         if (inp) { inp.focus(); inp.select(); }
       }
     });
+    window.addEventListener('resize', () => renderBoard());
   }
 
   // ---------------------------------------------------------------- キーボード操作
@@ -779,10 +1033,29 @@
     return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
   }
 
+  function anyOverlay() {
+    return ['#portModal', '#modal', '#flashModal', '#welcome'].some((s) => !$(s).hidden);
+  }
+
+  function setLearn(on) {
+    learnMode = !!on;
+    $('#optLearn').checked = learnMode;
+    if (learnMode && !singleSelected()) {
+      const first = orderedKeys().find((k) => !k.kc || k.kc === 'KC_NO') || orderedKeys()[0];
+      if (first) selection = new Set([first.id]);
+      renderBoard();
+      renderProps();
+    }
+    if (learnMode) $('#canvasWrap').focus({ preventScroll: true });
+    renderBanner();
+  }
+
   function initKeyboard() {
     document.addEventListener('keydown', (e) => {
       if (!$('#portModal').hidden) return;
       if (!$('#modal').hidden) { if (e.key === 'Escape') closeModal(); return; }
+      if (!$('#flashModal').hidden) { if (e.key === 'Escape') closeFlash(); return; }
+      if (!$('#welcome').hidden) { if (e.key === 'Escape') closeWelcome(); return; }
       if (isTyping(e)) return;
 
       if (learnMode) {
@@ -790,13 +1063,8 @@
         e.preventDefault();
         const k = singleSelected();
         if (!k) { toast('キーコードを設定するキーをクリックで選んでください'); return; }
-        if (!kc) { toast('このキー (' + e.code + ') には対応していません。右のパネルで直接入力してください'); return; }
-        pushUndo();
-        k.kc = kc;
-        const next = nextKey(k);
-        selection = new Set(next ? [next.id] : []);
-        if (next) scrollIntoView(next);
-        refresh();
+        if (!kc) { toast('このキー (' + e.code + ') には対応していません。右のパネルか左のボタンで設定してください'); return; }
+        setKeycode(k, kc);
         return;
       }
 
@@ -811,16 +1079,16 @@
       const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
       if (arrows[e.key]) {
         e.preventDefault();
-        const step = e.shiftKey ? 1 : e.altKey ? 0.05 : 0.25;
+        const st = e.shiftKey ? 1 : e.altKey ? 0.05 : 0.25;
         const d = arrows[e.key];
         if (keys.length) {
           pushUndo();
           keys.forEach((k) => {
-            k.x = rnd(k.x + d[0] * step); k.y = rnd(k.y + d[1] * step);
-            if (k.r) { k.rx = rnd(k.rx + d[0] * step); k.ry = rnd(k.ry + d[1] * step); }
+            k.x = rnd(k.x + d[0] * st); k.y = rnd(k.y + d[1] * st);
+            if (k.r) { k.rx = rnd(k.rx + d[0] * st); k.ry = rnd(k.ry + d[1] * st); }
           });
         } else {
-          project.cursor = { x: Math.max(0, rnd(project.cursor.x + d[0] * step)), y: Math.max(0, rnd(project.cursor.y + d[1] * step)) };
+          project.cursor = { x: Math.max(0, rnd(project.cursor.x + d[0] * st)), y: Math.max(0, rnd(project.cursor.y + d[1] * st)) };
         }
         refresh();
         return;
@@ -829,6 +1097,15 @@
       if (e.key === 'Escape') { selection = new Set(); refresh(); return; }
       if (e.key === 'Enter') { e.preventDefault(); newRow(); return; }
     });
+  }
+
+  function setKeycode(k, kc) {
+    pushUndo();
+    k.kc = kc;
+    const next = nextKey(k);
+    selection = new Set(next ? [next.id] : []);
+    if (next) scrollIntoView(next);
+    refresh();
   }
 
   // ---------------------------------------------------------------- 編集コマンド
@@ -841,12 +1118,20 @@
     refresh();
   }
 
+  function unassignSelected() {
+    const keys = selectedKeys().filter((k) => k.pins);
+    if (!keys.length) { toast('スイッチが割り当てられたキーを選択してください'); return; }
+    pushUndo();
+    keys.forEach((k) => { k.pins = null; k.dirs = {}; delete k.detect; });
+    refresh();
+    toast('割り当てを解除しました。選択したままスイッチを押すと再割り当てできます。');
+  }
+
   function duplicate() {
     const keys = selectedKeys();
     if (!keys.length) return;
     pushUndo();
-    const ys = keys.map((k) => k.y + k.h);
-    const dy = Math.max(...ys) - Math.min(...keys.map((k) => k.y));
+    const dy = Math.max(...keys.map((k) => k.y + k.h)) - Math.min(...keys.map((k) => k.y));
     selection = new Set();
     keys.forEach((k) => {
       const c = makeKey(k.x, k.y + dy, { w: k.w, h: k.h, r: k.r, rx: k.rx, ry: k.r ? k.ry + dy : 0, kc: k.kc });
@@ -860,7 +1145,7 @@
     const y = last && project.cursor.x > 0 ? Math.max(project.cursor.y, last.y) : project.cursor.y;
     project.cursor = { x: 0, y: rnd(Math.floor(y) + 1) };
     refresh();
-    toast('次のキーは ' + (project.cursor.y + 1) + ' 行目の左端に追加されます', 1500);
+    toast('次のキーは ' + (project.cursor.y + 1) + ' 行目の左端に並びます', 1500);
   }
 
   function setWidth(w) {
@@ -900,6 +1185,7 @@
 
   function guessKeycodes() {
     const keys = selectedKeys().length ? selectedKeys() : project.keys;
+    if (!project.keys.length) return;
     const xs = project.keys.map((k) => Matrix.center(k)[0]);
     const mid = (Math.min(...xs) + Math.max(...xs)) / 2;
     pushUndo();
@@ -925,12 +1211,11 @@
   }
 
   function saveProject() {
+    readMetaForm();
     download(Ex.folderName(project.meta.name) + '.kbmm.json', JSON.stringify(project, null, 2));
   }
 
-  let fileMode = 'open';
-  function openFile(mode) {
-    fileMode = mode;
+  function openFile() {
     const fi = $('#fileInput');
     fi.value = '';
     fi.click();
@@ -963,8 +1248,9 @@
     const first = KLE.sortKeys(added)[0];
     selection = new Set(first ? [first.id] : []);
     fillMetaForm();
+    if (step < 3) goStep(3);
     refresh();
-    toast(added.length + ' 個のキーを読み込みました。選択中のキーに対応するスイッチを押すと、順に割り当てられます。', 5000);
+    toast(added.length + ' 個のキーを読み込みました。選択中 (青) のキーに対応するスイッチを押すと、順に割り当てられます。', 5000);
   }
 
   function initFiles() {
@@ -981,11 +1267,26 @@
         selection = new Set();
         fillMetaForm();
         refresh();
+        goStep(4);
         toast('プロジェクトを開きました');
         return;
       }
       importKleText(text);
     });
+    $('#fwInput').addEventListener('change', async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const purpose = $('#fwInput').dataset.purpose || 'qmk';
+      flashFirmware({ name: f.name, bytes: bytes, purpose: purpose, boot: purpose === 'probe' ? currentBoard().boot : null });
+    });
+  }
+
+  function pickFirmwareFile(purpose) {
+    const fi = $('#fwInput');
+    fi.dataset.purpose = purpose;
+    fi.value = '';
+    fi.click();
   }
 
   // ---------------------------------------------------------------- 書き出し
@@ -1001,24 +1302,33 @@
 
   function closeModal() { $('#modal').hidden = true; }
 
-  function doExport(kind) {
+  function prepareExport() {
     readMetaForm();
+    const prep = Ex.prepare(project, inference);
+    if (prep.problems.length) { alert('書き出せません:\n\n' + prep.problems.join('\n')); return null; }
+    try { Ex.hex4(project.meta.vid); Ex.hex4(project.meta.pid); } catch (e) { alert(e.message); return null; }
+    return prep;
+  }
+
+  function doExport(kind) {
+    $('#fileMenu').hidden = true;
     if (kind === 'kle') {
+      readMetaForm();
       openModal('KLE JSON (keyboard-layout-editor.com で読み込めます)', JSON.stringify(Ex.kleJson(project), null, 2),
         Ex.folderName(project.meta.name) + '.kle.json');
       return;
     }
-    const prep = Ex.prepare(project, inference);
-    if (prep.problems.length) { alert('書き出せません:\n\n' + prep.problems.join('\n')); return; }
+    const prep = prepareExport();
+    if (!prep) return;
     try {
       const name = Ex.folderName(project.meta.name);
       const json = (o) => JSON.stringify(o, null, 2) + '\n';
       if (kind === 'via') {
         openModal('VIA 用 JSON', json(Ex.viaJson(project, inference, prep)), name + '.via.json',
-          prep.notes.concat(['VIA (usevia.app) の Settings で「Show Design tab」を有効にし、Design タブからこのファイルを読み込みます。']));
+          prep.notes.concat(['usevia.app の Settings で「Show Design tab」を有効にし、Design タブからこのファイルを読み込みます。キーボードには、この JSON と同じ設定の QMK (VIA 対応) ファームウェアが必要です。']));
       } else if (kind === 'vial') {
         openModal('Vial 用 vial.json', json(Ex.vialJson(project, inference, prep)), 'vial.json',
-          prep.notes.concat(['vial.json は vial-qmk の keyboards/<名前>/keymaps/vial/ に置いてビルドします。ZIP 一式にはすべて含まれています。']));
+          prep.notes.concat(['vial.json は vial-qmk の keyboards/<名前>/keymaps/vial/ に置いてビルドします (「QMK 一式」の ZIP にすべて含まれています)。']));
       } else if (kind === 'keyboard') {
         openModal('QMK keyboard.json', json(Ex.keyboardJson(project, inference, prep)), 'keyboard.json', prep.notes);
       } else if (kind === 'keymap') {
@@ -1055,31 +1365,481 @@
     scheduleSave();
   }
 
-  // ---------------------------------------------------------------- USB デバイスの判別 / デスクトップ版
-  const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
-  const VENDORS = {
-    0x2341: 'Arduino', 0x2A03: 'Arduino', 0x1B4F: 'SparkFun', 0x2E8A: 'Raspberry Pi (RP2040)', 0x239A: 'Adafruit',
-    0x1A86: 'CH340 USB シリアル', 0x0403: 'FTDI USB シリアル', 0x10C4: 'CP210x USB シリアル',
+  // ---------------------------------------------------------------- STEP 1: マイコンの種類
+  const BOARDS = {
+    promicro: { file: 'kbprobe-promicro-atmega32u4.hex', boot: 'caterina', target: 'promicro',
+      hint: '書き込みの途中で求められたら、リセットボタンを素早く 2 回押します (ボタンがない場合は RST と GND のピンを 2 回ショート)。' },
+    'rp2040-generic': { file: 'kbprobe-rp2040-generic.uf2', boot: 'uf2', target: 'rp2040',
+      hint: 'BOOT (BOOTSEL) ボタンを押しながら USB を挿すと書き込みモードになります。' },
+    'rp2040-pico': { file: 'kbprobe-rp2040-pico.uf2', boot: 'uf2', target: 'rp2040',
+      hint: 'BOOTSEL ボタンを押しながら USB を挿すと書き込みモードになります。' },
+    elitec: { file: 'kbprobe-promicro-atmega32u4.hex', boot: 'dfu', target: 'elitec',
+      hint: 'Atmel DFU のボードはこのアプリから書き込めないため、QMK Toolbox を使います (ボタンを押すと手順を表示します)。' },
   };
-  const PROBE_VIDS = new Set([0x2341, 0x2A03, 0x1B4F, 0x2E8A, 0x239A]);
-  // Pro Micro 等の書き込み待ち (Caterina ブートローダー)。書き込みの邪魔をしないよう自動接続しない
-  const BOOTLOADERS = new Set(['2341:0036', '2341:0037', '2A03:0036', '1B4F:9203', '1B4F:9205']);
 
-  function usbId(v) {
-    if (typeof v === 'number') return v;
-    if (v == null || v === '') return null;
-    const s = String(v).trim();
-    const n = /^0x/i.test(s) ? parseInt(s, 16) : parseInt(s, 10);
-    return isFinite(n) ? n : null;
+  function currentBoard() {
+    const id = ls.get('kbmm.board', project.mcu === 'RP2040' ? 'rp2040-generic' : project.meta.target === 'elitec' ? 'elitec' : 'promicro');
+    return Object.assign({ id: id }, BOARDS[id] || BOARDS.promicro);
   }
-  function hexId(n) { return n == null ? '????' : n.toString(16).toUpperCase().padStart(4, '0'); }
-  function isBootloader(vid, pid) { return vid != null && BOOTLOADERS.has(hexId(vid) + ':' + hexId(pid)); }
 
+  function renderBoardCards() {
+    const b = currentBoard();
+    $$('.mcu').forEach((el) => el.classList.toggle('on', el.dataset.mcu === b.id));
+    $('#probeHint').textContent = b.hint;
+  }
+
+  async function loadProbeFirmware(name) {
+    try {
+      if (desktop) {
+        const list = await desktop.bundledFirmware();
+        if (!list.includes(name)) return null;
+        return new Uint8Array(await desktop.readBundledFirmware(name));
+      }
+      if (location.protocol === 'file:') return null;
+      const r = await fetch('firmware/' + name, { cache: 'no-cache' });
+      if (!r.ok) return null;
+      return new Uint8Array(await r.arrayBuffer());
+    } catch (e) { return null; }
+  }
+
+  async function flashProbe() {
+    const b = currentBoard();
+    const bytes = await loadProbeFirmware(b.file);
+    if (!bytes) {
+      W.open('KBProbe を書き込む', ['boot', 'write', 'done']);
+      W.fail('アプリに同梱の KBProbe が見つかりませんでした。GitHub の Releases から <b>' + esc(b.file) + '</b> をダウンロードし、「ファイルを選ぶ」から書き込んでください。', [
+        { label: 'Releases を開く', href: REPO_URL + '/releases/latest' },
+        { label: 'ファイルを選ぶ', primary: true, onClick: () => { closeFlash(); pickFirmwareFile('probe'); } },
+      ]);
+      return;
+    }
+    flashFirmware({ name: b.file, bytes: bytes, boot: b.boot, purpose: 'probe' });
+  }
+
+  // ---------------------------------------------------------------- 書き込みウィザード
+  class Cancelled extends Error {}
+  let job = null;
+
+  const W = {
+    open(title, steps) {
+      $('#flashTitle').textContent = title;
+      $$('#flashSteps li').forEach((li) => { li.hidden = steps.indexOf(li.dataset.fs) < 0; li.className = ''; });
+      $('#flashLog').textContent = '';
+      $('#flashLog').parentElement.open = false;
+      W.msg('');
+      W.bar(0);
+      W.actions([]);
+      W.closable(true);
+      $('#flashModal').hidden = false;
+    },
+    step(id, state) {
+      const li = document.querySelector('#flashSteps li[data-fs="' + id + '"]');
+      if (li) li.className = state || '';
+    },
+    failActive() { $$('#flashSteps li.active').forEach((li) => { li.className = 'fail'; }); },
+    msg(html) { $('#flashMsg').innerHTML = html; },
+    bar(pct, cls) {
+      $('#flashBar').style.width = Math.max(0, Math.min(100, pct)) + '%';
+      $('#flashBar').parentElement.className = 'bar' + (cls ? ' ' + cls : '');
+    },
+    actions(list) {
+      const el = $('#flashActions');
+      el.innerHTML = '';
+      list.forEach((a) => {
+        const b = document.createElement(a.href ? 'a' : 'button');
+        b.className = 'btn' + (a.primary ? ' primary' : '') + (a.ghost ? ' ghost' : '');
+        b.innerHTML = (a.icon ? icon(a.icon) : '') + esc(a.label);
+        if (a.href) { b.href = a.href; b.target = '_blank'; b.rel = 'noopener'; }
+        if (a.onClick) b.addEventListener('click', a.onClick);
+        el.appendChild(b);
+      });
+    },
+    log(text) {
+      const el = $('#flashLog');
+      el.textContent += text.endsWith('\n') ? text : text + '\n';
+      if (el.textContent.length > 60000) el.textContent = el.textContent.slice(-50000);
+      el.scrollTop = el.scrollHeight;
+    },
+    closable(on) { $('#flashClose').disabled = !on; W.canClose = on; },
+    fail(html, actions) {
+      W.failActive();
+      W.bar(100, 'err');
+      W.msg('<div class="msg err">' + html + '</div>');
+      W.actions((actions || []).concat([{ label: '閉じる', onClick: closeFlash }]));
+      W.closable(true);
+    },
+    canClose: true,
+  };
+
+  function newJob() {
+    if (job) job.cancel();
+    const j = { cancelled: false, hooks: [], cancel() { if (this.cancelled) return; this.cancelled = true; this.hooks.forEach((f) => { try { f(); } catch (e) { /* noop */ } }); } };
+    job = j;
+    return j;
+  }
+  function check(j) { if (j.cancelled) throw new Cancelled(); }
+
+  function closeFlash() {
+    if (!W.canClose) { toast('書き込み中は閉じられません。終わるまでお待ちください (USB を抜かないでください)'); return; }
+    if (job) job.cancel();
+    job = null;
+    flashBusy = false;
+    $('#flashModal').hidden = true;
+  }
+
+  const RESET_HELP = '<b>キーボードのリセットボタンを素早く 2 回</b>押してください。' +
+    '<br><span class="muted">リセットボタンがない Pro Micro は、RST と GND のピンをピンセットなどで素早く 2 回ショートします。QMK が入っていて QK_BOOT キーがあれば、それを押しても OK です。</span>';
+  const BOOTSEL_HELP = '<b>BOOT (BOOTSEL) ボタンを押しながら、USB を挿し直してください。</b>' +
+    '<br><span class="muted">QMK が入っている場合は、リセットを素早く 2 回押すか QK_BOOT キーでも切り替わります。PC に「RPI-RP2」というドライブが現れれば OK です。</span>';
+
+  /**
+   * ファームウェアを書き込む
+   * fw: { name, bytes, purpose: 'probe' | 'qmk', boot?: 'caterina' | 'uf2' | 'dfu', keymap?, keepOpen? }
+   */
+  async function flashFirmware(fw) {
+    const j = newJob();
+    flashBusy = true;
+    if (!fw.keepOpen) W.open(fw.purpose === 'probe' ? 'KBProbe を書き込む' : 'ファームウェアを書き込む: ' + fw.name, ['boot', 'write', 'done']);
+    W.log('ファイル: ' + fw.name + ' (' + fw.bytes.length + ' バイト)');
+    let det;
+    try {
+      det = Flash.detectFirmware(fw.name, fw.bytes);
+    } catch (e) {
+      W.fail(esc(e.message));
+      return;
+    }
+    let boot = fw.boot || (det.kind === 'uf2' ? 'uf2' : project.meta.target === 'elitec' ? 'dfu' : 'caterina');
+    if (det.kind === 'uf2' && boot !== 'uf2') {
+      W.fail('.uf2 は RP2040 用のファイルです。ATmega32U4 (Pro Micro など) には .hex を使います。');
+      return;
+    }
+    if (det.kind === 'hex' && boot === 'uf2') {
+      W.fail('.hex は ATmega32U4 (Pro Micro など) 用のファイルです。RP2040 には .uf2 を使います。');
+      return;
+    }
+    try {
+      if (boot === 'dfu') flashDfu(fw);
+      else if (boot === 'uf2') await flashUf2(fw, det, j);
+      else await flashAvr(fw, det, j);
+    } catch (e) {
+      if (e instanceof Cancelled) return;
+      W.log('エラー: ' + (e && e.stack || e));
+      W.fail(esc(e.message || String(e)), [{ label: 'もう一度', primary: true, icon: 'refresh', onClick: () => flashFirmware(Object.assign({}, fw, { keepOpen: false })) }]);
+    }
+  }
+
+  function flashDfu(fw) {
+    W.step('boot', 'fail');
+    W.bar(0);
+    W.msg('Elite-C などの <b>Atmel DFU</b> ブートローダーには、このアプリからは書き込めません。<ol>' +
+      '<li>下の「ファイルを保存」で <b>' + esc(fw.name) + '</b> を保存します。</li>' +
+      '<li><a href="https://github.com/qmk/qmk_toolbox/releases" target="_blank" rel="noopener">QMK Toolbox</a> を起動し、保存したファイルを選びます。</li>' +
+      '<li>キーボードのリセットを押してブートローダーに入れ、「Flash」を押します。</li></ol>');
+    W.actions([
+      { label: 'QMK Toolbox を入手', href: 'https://github.com/qmk/qmk_toolbox/releases' },
+      { label: 'ファイルを保存', primary: true, icon: 'download', onClick: () => download(fw.name, new Blob([fw.bytes])) },
+      { label: '閉じる', onClick: closeFlash },
+    ]);
+    flashBusy = false;
+  }
+
+  /** 接続中の KBProbe を 1200bps のリセットでブートローダーに切り替える */
+  async function touchConnected(j) {
+    if (!device || device.kind !== 'serial') return false;
+    const port = device.port;
+    W.msg('キーボードを書き込みモード (ブートローダー) に切り替えています…');
+    await device.close();
+    check(j);
+    try {
+      await Flash.touch1200(port);
+      W.log('1200bps リセットを送りました');
+      return true;
+    } catch (e) {
+      W.log('1200bps リセットに失敗: ' + e.message);
+      return false;
+    }
+  }
+
+  let bootPortResult = null;
+  window.__kbmmRequestBootPort = async () => {
+    try { bootPortResult = await navigator.serial.requestPort(); return true; } catch (e) { bootPortResult = null; return false; }
+  };
+
+  async function waitPermittedBootPort(ms, j) {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      check(j);
+      const ports = await navigator.serial.getPorts();
+      const p = ports.find((x) => { const i = portIds(x); return isBootloader(i.vid, i.pid); });
+      if (p) return p;
+      await Flash.sleep(250);
+    }
+    return null;
+  }
+
+  function browserPickBootPort(j, touched) {
+    return new Promise((resolve, reject) => {
+      j.hooks.push(() => reject(new Cancelled()));
+      W.msg((touched ? 'ブートローダーに切り替えました。<b>すぐに</b>' : RESET_HELP + '<br>その後<b>すぐに</b>') +
+        '下の「ブートローダーを選択」を押し、一覧に出るポートを選んでください。' +
+        '<br><span class="muted">ブートローダーは約 8 秒で終わります。間に合わなかったら、リセットを 2 回押し直すと一覧に再び現れます。</span>');
+      W.actions([
+        { label: 'キャンセル', ghost: true, onClick: () => { j.cancel(); closeFlash(); } },
+        {
+          label: 'ブートローダーを選択', primary: true, icon: 'usb', onClick: async () => {
+            try {
+              const p = await navigator.serial.requestPort({ filters: BOOT_VENDORS.map((v) => ({ usbVendorId: v })) });
+              resolve(p);
+            } catch (e) { /* 選ばなかった: もう一度押せる */ }
+          },
+        },
+      ]);
+    });
+  }
+
+  async function flashAvr(fw, det, j) {
+    W.step('boot', 'active');
+    W.bar(0);
+    const touched = await touchConnected(j);
+    check(j);
+    let port = null;
+    if (desktop) {
+      W.msg((touched ? 'ブートローダーを待っています…<br><span class="muted">しばらく待っても進まない場合は、</span>' : '') + RESET_HELP +
+        '<br>ブートローダーが見つかると、自動で書き込みが始まります。');
+      W.actions([{ label: 'キャンセル', onClick: () => { j.cancel(); closeFlash(); } }]);
+      j.hooks.push(() => desktop.cancelBootloaderPort());
+      bootPortResult = null;
+      const ok = await desktop.requestBootloaderPort(Array.from(BOOTLOADERS), 90000);
+      check(j);
+      port = ok ? bootPortResult : null;
+      bootPortResult = null;
+      if (!port) throw new Error('ブートローダーが見つかりませんでした。USB ケーブルを確認し、リセットを素早く 2 回押してから「もう一度」を押してください。');
+    } else {
+      if (touched) {
+        W.msg('ブートローダーを待っています…');
+        port = await waitPermittedBootPort(3000, j);
+      }
+      if (!port) port = await browserPickBootPort(j, touched);
+    }
+    check(j);
+    const i = portIds(port);
+    W.log('ブートローダー: USB ' + hexId(i.vid) + ':' + hexId(i.pid));
+    W.step('boot', 'done');
+    W.step('write', 'active');
+    W.msg('書き込んでいます… <b>USB を抜かないでください。</b>');
+    W.actions([]);
+    W.closable(false);
+    const io = new Flash.PortIO(port);
+    try {
+      await io.open();
+    } catch (e) {
+      W.closable(true);
+      throw new Error('ブートローダーのポートを開けませんでした (' + e.name + ')。時間切れの可能性があります。リセットを 2 回押してから「もう一度」を押してください。');
+    }
+    let result;
+    try {
+      result = await Flash.flashCaterina(io, det.image, {
+        log: W.log,
+        onProgress: (phase, d, t) => {
+          const pct = phase === 'connect' ? 2 : phase === 'erase' ? 5 : phase === 'write' ? 5 + 65 * d / t : phase === 'verify' ? 70 + 30 * d / t : 100;
+          W.bar(pct);
+          if (phase === 'erase') W.msg('消去しています… <b>USB を抜かないでください。</b>');
+          if (phase === 'write') W.msg('書き込んでいます… ' + d + ' / ' + t + ' ページ <b>USB を抜かないでください。</b>');
+          if (phase === 'verify') W.msg('確認しています… ' + d + ' / ' + t + ' ページ');
+        },
+      });
+    } catch (e) {
+      if (e instanceof Flash.Timeout) {
+        throw new Error('ブートローダーから応答がありません。書き込みモードの時間切れ (約 8 秒) の可能性があります。' +
+          'リセットを素早く 2 回押してから「もう一度」を押してください。');
+      }
+      throw e;
+    } finally {
+      await io.close();
+      W.closable(true);
+    }
+    W.log('完了: ' + result.bytes + ' バイト (' + result.chip + ')');
+    flashDone(fw, result.bytes + ' バイトを書き込み、内容を確認しました。');
+  }
+
+  async function flashUf2(fw, det, j) {
+    W.step('boot', 'active');
+    W.bar(0);
+    if (det.info && det.info.family && det.info.familyName !== 'RP2040' && !/RP2040/.test(det.info.familyName)) {
+      W.log('UF2 のファミリー: ' + det.info.familyName);
+    }
+    const touched = await touchConnected(j);
+    check(j);
+    if (desktop) {
+      W.msg((touched ? '書き込みモードに切り替えています…<br><span class="muted">しばらく待っても進まない場合は、</span>' : '') + BOOTSEL_HELP +
+        '<br>ドライブが見つかると、自動で書き込みます。');
+      W.actions([{ label: 'キャンセル', onClick: () => { j.cancel(); closeFlash(); } }]);
+      j.hooks.push(() => desktop.cancelUf2());
+      const r = await desktop.writeUf2(fw.bytes, 90000);
+      check(j);
+      if (!r.ok) {
+        throw new Error(r.error === 'timeout'
+          ? 'RPI-RP2 ドライブが見つかりませんでした。BOOT ボタンを押しながら USB を挿し直してから「もう一度」を押してください。'
+          : '書き込めませんでした: ' + r.error);
+      }
+      W.log('書き込み先: ' + r.drive);
+      W.step('boot', 'done');
+      W.step('write', 'done');
+      flashDone(fw, 'RPI-RP2 ドライブ (' + r.drive + ') に書き込みました。ボードは自動で再起動します。');
+      return;
+    }
+    // ブラウザ: ドライブ (フォルダ) を選んで書き込む / ダウンロードして手動でコピー
+    await new Promise((resolve, reject) => {
+      j.hooks.push(() => reject(new Cancelled()));
+      W.msg((touched ? 'ボードを書き込みモードに切り替えました。PC に「RPI-RP2」ドライブが現れるまで待ってください。<br><span class="muted">現れない場合は、</span>' : '') +
+        BOOTSEL_HELP + '<br>ドライブが現れたら、下のボタンで書き込みます。');
+      const acts = [{ label: 'キャンセル', ghost: true, onClick: () => { j.cancel(); closeFlash(); } }];
+      acts.push({
+        label: 'ダウンロードして手動でコピー', icon: 'download', onClick: () => {
+          download(fw.name, new Blob([fw.bytes]));
+          W.step('boot', 'done');
+          W.step('write', 'active');
+          W.msg('ダウンロードした <b>' + esc(fw.name) + '</b> を、<b>RPI-RP2 ドライブにドラッグ＆ドロップ</b>してください。コピーが終わるとボードが自動で再起動し、ドライブが消えます。');
+          W.actions([{ label: 'コピーしました', primary: true, icon: 'check', onClick: () => { W.step('write', 'done'); flashDone(fw, ''); resolve(); } }]);
+        },
+      });
+      if (window.showDirectoryPicker) {
+        acts.push({
+          label: 'RPI-RP2 ドライブに書き込む', primary: true, icon: 'bolt', onClick: async () => {
+            let dir;
+            try { dir = await window.showDirectoryPicker({ mode: 'readwrite' }); } catch (e) { return; }
+            try {
+              await dir.getFileHandle('INFO_UF2.TXT');
+            } catch (e) {
+              if (!confirm('選んだ場所に INFO_UF2.TXT がありません。RPI-RP2 ドライブではない可能性があります。それでも書き込みますか？')) return;
+            }
+            W.step('boot', 'done');
+            W.step('write', 'active');
+            W.msg('書き込んでいます…');
+            try {
+              const fh = await dir.getFileHandle('firmware.uf2', { create: true });
+              const w = await fh.createWritable();
+              await w.write(fw.bytes);
+              try { await w.close(); } catch (e) { W.log('close: ' + e.message + ' (書き込み後にボードが再起動した可能性があります)'); }
+            } catch (e) {
+              W.fail('書き込めませんでした (' + esc(e.message) + ')。「ダウンロードして手動でコピー」を試してください。');
+              return;
+            }
+            W.step('write', 'done');
+            flashDone(fw, 'RPI-RP2 ドライブに書き込みました。ボードは自動で再起動します。');
+            resolve();
+          },
+        });
+      }
+      W.actions(acts);
+    });
+  }
+
+  function flashDone(fw, detail) {
+    $$('#flashSteps li.active').forEach((li) => { li.className = 'done'; });
+    W.step('done', 'done');
+    W.bar(100, 'ok');
+    flashBusy = false;
+    job = null;
+    if (fw.purpose === 'probe') {
+      expectProbeUntil = Date.now() + 25000;
+      W.msg('<div class="big-ok">' + icon('check') + 'KBProbe を書き込みました</div>' + esc(detail) +
+        '<br>数秒で KBProbe が起動します。' + (desktop ? '起動すると自動で接続します。' : '「次へ: 接続」で接続してください。'));
+      W.actions([{ label: '次へ: 接続', primary: true, icon: 'chevR', onClick: () => { closeFlash(); goStep(2); } }]);
+    } else {
+      const km = fw.keymap || '';
+      W.msg('<div class="big-ok">' + icon('check') + 'ファームウェアを書き込みました</div>' + esc(detail) + '<ol>' +
+        (km !== 'vial' ? '<li><b>VIA</b>: <a href="https://usevia.app" target="_blank" rel="noopener">usevia.app</a> → Settings で「Show Design tab」をオン → Design タブで via.json を読み込む</li>' : '') +
+        (km !== 'via' ? '<li><b>Vial</b>: Vial アプリを起動すると自動で認識されます</li>' : '') +
+        '</ol><span class="muted">もう一度配線を調べるときは、KBProbe を書き込み直してください。</span>');
+      W.actions([
+        { label: 'via.json を保存', icon: 'download', onClick: () => doExport('via') },
+        { label: '閉じる', primary: true, onClick: closeFlash },
+      ]);
+    }
+  }
+
+  // ---------------------------------------------------------------- QMK でビルド (デスクトップ版)
+  let qmk = null;              // qmkInfo() の結果
+  let qmkKeymap = ls.get('kbmm.keymap', 'via');
+
+  async function renderQmkBox(force) {
+    const el = $('#qmkBox');
+    if (!desktop) {
+      el.innerHTML = '<b>ブラウザ版ではビルドできません。</b><br>' +
+        '<a href="' + REPO_URL + '/releases/latest" target="_blank" rel="noopener">デスクトップ版</a> なら QMK CLI を使ってビルドから書き込みまでできます。' +
+        'または「QMK 一式」の ZIP を自分でビルドし、下のボタンでできたファイルを書き込みます。';
+      return;
+    }
+    if (!qmk || force) {
+      el.innerHTML = '<span class="muted">QMK CLI を確認しています…</span>';
+      try { qmk = await desktop.qmkInfo(); } catch (e) { qmk = { found: false, error: e.message }; }
+    }
+    if (!qmk.found || !qmk.qmkHome) {
+      el.innerHTML = (qmk.found ? '<div class="msg warn">' + esc(qmk.error || '') + '</div>' : '<b>QMK CLI が見つかりません。</b> インストールすると、ここでビルドから書き込みまでできます。') +
+        '<ul style="margin:6px 0;padding-left:18px">' +
+        '<li>Windows: <a href="https://msys.qmk.fm" target="_blank" rel="noopener">QMK MSYS</a> をインストール</li>' +
+        '<li>macOS: <code>brew install qmk/qmk/qmk</code></li>' +
+        '<li>Linux: <code>python3 -m pip install --user qmk</code></li>' +
+        '<li>そのあと <code>qmk setup</code> を実行</li>' +
+        '<li>Vial を使う場合: <a href="https://get.vial.today/docs/porting-to-via.html" target="_blank" rel="noopener">vial-qmk</a> を clone して <code>qmk config user.qmk_home=&lt;vial-qmk の場所&gt;</code></li></ul>' +
+        '<button class="btn small" id="btnQmkRecheck">' + icon('refresh') + 'もう一度確認</button>';
+      $('#btnQmkRecheck').addEventListener('click', () => renderQmkBox(true));
+      return;
+    }
+    if (qmkKeymap === 'vial' && !qmk.vial) qmkKeymap = 'via';
+    const seg = (id, label, ok) => '<button data-km="' + id + '"' + (qmkKeymap === id ? ' class="on"' : '') + (ok ? '' : ' disabled') + '>' + label + '</button>';
+    el.innerHTML = '<b>QMK CLI</b> でビルドして、そのまま書き込みます。' +
+      '<div class="seg">' + seg('via', 'VIA', true) + seg('vial', 'Vial', qmk.vial) + seg('default', '標準', true) + '</div>' +
+      (qmk.vial ? '' : '<div class="hint" style="margin:0 0 6px">Vial でビルドするには、qmk_home を vial-qmk にします。</div>') +
+      '<div class="path">qmk_home: ' + esc(qmk.qmkHome) + '</div>' +
+      '<button class="btn primary wide" id="btnBuildFlash" style="margin-top:10px">' + icon('bolt') + 'ビルドして書き込む</button>';
+    el.querySelectorAll('[data-km]').forEach((b) => b.addEventListener('click', () => {
+      qmkKeymap = b.dataset.km;
+      ls.set('kbmm.keymap', qmkKeymap);
+      renderQmkBox();
+    }));
+    $('#btnBuildFlash').addEventListener('click', buildAndFlash);
+  }
+
+  async function buildAndFlash() {
+    const prep = prepareExport();
+    if (!prep) return;
+    const files = Ex.qmkFiles(project, inference, prep).map((f) => ({ name: f.name, content: f.content }));
+    const kb = Ex.folderName(project.meta.name);
+    const keymap = qmkKeymap;
+    const j = newJob();
+    flashBusy = true;
+    W.open('QMK ファームウェアをビルドして書き込む', ['build', 'boot', 'write', 'done']);
+    W.step('build', 'active');
+    W.msg('QMK でビルドしています (kbmm/' + esc(kb) + ', ' + esc(keymap) + ')…<br><span class="muted">初めてのビルドは数分かかることがあります。</span>');
+    W.bar(3);
+    W.closable(false);
+    let r;
+    try {
+      r = await desktop.qmkBuild({ kb: kb, keymap: keymap, files: files });
+    } catch (e) {
+      r = { ok: false, error: e.message };
+    }
+    W.closable(true);
+    if (j.cancelled) return;
+    if (!r.ok) {
+      W.fail(esc(r.error) + '<br><span class="muted">「詳しいログ」にビルドの出力があります。</span>');
+      $('#flashLog').parentElement.open = true;
+      flashBusy = false;
+      return;
+    }
+    W.step('build', 'done');
+    W.log('→ ' + r.path);
+    flashFirmware({ name: r.name, bytes: new Uint8Array(r.data), purpose: 'qmk', keymap: keymap, keepOpen: true });
+  }
+
+  // ---------------------------------------------------------------- デスクトップ版: ポート選択
   let portChoice = null;
 
   function choosePort(id) {
     $('#portModal').hidden = true;
-    window.kbmmDesktop.choosePort(id || '');
+    desktop.choosePort(id || '');
     portChoice = null;
   }
 
@@ -1087,8 +1847,9 @@
     const list = ports.map((p) => {
       const vid = usbId(p.vendorId), pid = usbId(p.productId);
       const boot = isBootloader(vid, pid);
-      return Object.assign({}, p, { vid: vid, pid: pid, boot: boot, likely: vid != null && PROBE_VIDS.has(vid) && !boot });
-    }).sort((a, b) => (b.likely - a.likely) || String(a.portName).localeCompare(String(b.portName)));
+      const known = knownProbes().includes(probeKey(vid, pid));
+      return Object.assign({}, p, { vid: vid, pid: pid, boot: boot, known: known, likely: vid != null && PROBE_VIDS.has(vid) && !boot });
+    }).sort((a, b) => (b.known - a.known) || (b.likely - a.likely) || String(a.portName).localeCompare(String(b.portName)));
     if (!list.some((p) => p.portId === portChoice)) portChoice = null;
     if (!portChoice) {
       const likely = list.filter((p) => p.likely);
@@ -1099,7 +1860,7 @@
       el.innerHTML = '<div class="port-empty">シリアルポートが見つかりません。<br>キーボードを USB で接続してください。</div>';
     } else {
       el.innerHTML = list.map((p) => {
-        const badges = (p.likely ? '<span class="badge good">KBProbe の候補</span>' : '') +
+        const badges = (p.known ? '<span class="badge good">KBProbe</span>' : p.likely ? '<span class="badge good">KBProbe の候補</span>' : '') +
           (p.boot ? '<span class="badge boot">ブートローダー (書き込み待ち)</span>' : '');
         const vendor = p.vid != null && VENDORS[p.vid] ? VENDORS[p.vid] + ' / ' : '';
         const meta = esc(p.portName) + (p.vid != null ? ' / ' + esc(vendor) + 'USB ' + hexId(p.vid) + ':' + hexId(p.pid) : '') +
@@ -1117,21 +1878,18 @@
     $('#portModal').hidden = false;
   }
 
-  function initDesktop() {
-    const d = window.kbmmDesktop;
-    const fw = $('#fwLinks');
-    if (!d) {
-      fw.innerHTML = '<a href="' + REPO_URL + '/releases/latest" target="_blank" rel="noopener">ファームウェア・アプリを入手</a>' +
-        '<a href="' + REPO_URL + '#readme" target="_blank" rel="noopener">使い方</a>';
+  async function initDesktop() {
+    if (!desktop) {
+      $('#appVersion').textContent = 'Web 版';
       return;
     }
     document.body.classList.add('desktop');
-    fw.innerHTML = '<button id="btnFwFolder">ファームウェアのフォルダを開く</button>';
-    $('#btnFwFolder').addEventListener('click', async () => {
-      const err = await d.openFirmwareFolder();
-      if (err) toast('フォルダを開けませんでした: ' + err);
-    });
-    d.onSerialPorts(showPortPicker);
+    try {
+      const info = await desktop.info();
+      $('#appVersion').textContent = 'v' + info.version;
+    } catch (e) { /* noop */ }
+    desktop.onSerialPorts(showPortPicker);
+    desktop.onQmkLog((t) => W.log(t));
     $('#portOk').addEventListener('click', () => { if (portChoice) choosePort(portChoice); });
     $('#portCancel').addEventListener('click', () => choosePort(''));
     $('#portClose').addEventListener('click', () => choosePort(''));
@@ -1142,8 +1900,69 @@
     }, true);
   }
 
+  // ---------------------------------------------------------------- 自動接続
+  /** 自動で接続してよいポートか (デスクトップ版は全ポートが見えるため、KBProbe と通信できたことがあるボードだけ) */
+  function autoConnectable(port) {
+    const i = portIds(port);
+    if (isBootloader(i.vid, i.pid)) return false;
+    if (Date.now() < expectProbeUntil && isLikelyProbe(port)) return true;
+    if (desktop) return isKnownProbe(port);
+    return true;
+  }
+
+  function initSerial() {
+    if (!window.Devices.supported) {
+      $('#serialUnsupported').hidden = false;
+      $('#btnConnect').disabled = true;
+      return;
+    }
+    navigator.serial.addEventListener('connect', (e) => {
+      const port = e.target && e.target.open ? e.target : e.port;
+      if (device || !port || flashBusy) return;
+      const i = portIds(port);
+      if (isBootloader(i.vid, i.pid)) { log('--- ブートローダーが接続されました'); return; }
+      if (!autoConnectable(port)) return;
+      log('--- KBProbe が接続されました (USB ' + hexId(i.vid) + ':' + hexId(i.pid) + ')');
+      setTimeout(() => { if (!device && !flashBusy) connectSerial(port); }, 700);
+    });
+    navigator.serial.addEventListener('disconnect', (e) => {
+      const port = e.target && e.target.open ? e.target : e.port;
+      if (device && device.port === port) device.close();
+    });
+    navigator.serial.getPorts().then((ports) => {
+      ports = ports.filter(autoConnectable);
+      if (ports.length === 1 && !device) connectSerial(ports[0]);
+    });
+  }
+
+  // ---------------------------------------------------------------- ようこそ
+  function openWelcome() { $('#welcome').hidden = false; }
+  function closeWelcome() { $('#welcome').hidden = true; ls.set('kbmm.welcomed', true); }
+
   // ---------------------------------------------------------------- 初期化
+  const PALETTE = [
+    ['特殊', [['QK_BOOT', '書込モード'], ['MO(1)', ''], ['MO(2)', ''], ['TG(1)', ''], ['KC_TRNS', '透過'], ['KC_NO', 'なし']]],
+    ['日本語配列', [['KC_GRV', '半/全'], ['KC_INT1', ''], ['KC_INT3', ''], ['KC_INT4', ''], ['KC_INT5', ''], ['KC_INT2', ''], ['KC_LNG1', 'Mac'], ['KC_LNG2', 'Mac']]],
+    ['メディア', [['KC_MUTE', ''], ['KC_VOLD', ''], ['KC_VOLU', ''], ['KC_MPRV', ''], ['KC_MPLY', ''], ['KC_MNXT', '']]],
+    ['その他', [['KC_APP', ''], ['KC_PSCR', ''], ['KC_CAPS', ''], ['KC_LGUI', ''], ['KC_RGUI', ''], ['KC_BTN1', 'クリック']]],
+  ];
+
+  function buildPalette() {
+    $('#kcPalette').innerHTML = PALETTE.map((g) => '<div class="kc-group"><b>' + g[0] + '</b><div>' + g[1].map((e) =>
+      '<button class="kc-btn" data-kc="' + esc(e[0]) + '" title="' + esc(e[0]) + '">' + esc(KC.display(e[0]) || e[0]) +
+      (e[1] ? '<small>' + esc(e[1]) + '</small>' : '') + '</button>').join('') + '</div></div>').join('');
+    $$('.kc-btn').forEach((b) => b.addEventListener('click', () => {
+      const keys = selectedKeys();
+      if (!keys.length) { toast('先にキーを選択してください'); return; }
+      if (keys.length === 1) { setKeycode(keys[0], b.dataset.kc); return; }
+      pushUndo();
+      keys.forEach((k) => { k.kc = b.dataset.kc; });
+      refresh();
+    }));
+  }
+
   function init() {
+    window.Icons.hydrate();
     const sel = $('#metaTarget');
     Object.keys(Ex.TARGETS).forEach((k) => {
       const o = document.createElement('option');
@@ -1152,44 +1971,78 @@
       sel.appendChild(o);
     });
     $('#kcList').innerHTML = KC.ALL.map((k) => '<option value="' + esc(k) + '">').join('');
-    const wb = $('#widthBtns');
+    $('#lnkRepo').href = REPO_URL;
+    buildPalette();
+
+    // 幅メニュー
+    const wm = $('#widthMenu');
     WIDTHS.forEach((w) => {
       const b = document.createElement('button');
       b.textContent = w;
       b.title = '幅を ' + w + 'u にする';
-      b.addEventListener('click', () => setWidth(w));
-      wb.appendChild(b);
+      b.addEventListener('click', () => { setWidth(w); wm.hidden = true; });
+      wm.appendChild(b);
+    });
+    $('#btnWidth').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const ws = new Set(selectedKeys().map((k) => k.w));
+      wm.querySelectorAll('button').forEach((b) => b.classList.toggle('on', ws.size === 1 && ws.has(+b.textContent)));
+      wm.hidden = !wm.hidden;
+    });
+    $('#btnFileMenu').addEventListener('click', (e) => { e.stopPropagation(); $('#fileMenu').hidden = !$('#fileMenu').hidden; });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('#widthMenu')) wm.hidden = true;
+      if (!e.target.closest('#fileMenu')) $('#fileMenu').hidden = true;
     });
 
-    if (!window.Devices.supported) {
-      $('#serialUnsupported').hidden = false;
-      $('#btnConnect').disabled = true;
-    } else {
-      navigator.serial.addEventListener('connect', (e) => {
-        const port = e.target && e.target.open ? e.target : e.port;
-        if (device || !port) return;
-        const i = port.getInfo ? port.getInfo() : {};
-        if (isBootloader(i.usbVendorId, i.usbProductId)) { log('--- ブートローダーが接続されました (書き込み中のため自動接続しません)'); return; }
-        log('--- USB デバイスが接続されました');
-        setTimeout(() => { if (!device) connectSerial(port); }, 600);
-      });
-      navigator.serial.addEventListener('disconnect', (e) => {
-        const port = e.target && e.target.open ? e.target : e.port;
-        if (device && device.port === port) device.close();
-      });
-      // 以前に許可したポートが 1 つだけ繋がっていれば自動で接続
-      navigator.serial.getPorts().then((ports) => {
-        ports = ports.filter((p) => { const i = p.getInfo ? p.getInfo() : {}; return !isBootloader(i.usbVendorId, i.usbProductId); });
-        if (ports.length === 1 && !device) connectSerial(ports[0]);
-      });
-    }
+    // 手順
+    $$('.st').forEach((b) => b.addEventListener('click', () => goStep(+b.dataset.step)));
+    $$('.pane .next').forEach((b) => b.addEventListener('click', () => goStep(step + 1)));
+    $$('.pane .prev').forEach((b) => b.addEventListener('click', () => goStep(step - 1)));
+    document.addEventListener('click', (e) => {
+      const g = e.target.closest('[data-goto]');
+      if (g) goStep(+g.dataset.goto);
+      const t = e.target.closest('[data-tabgo]');
+      if (t) setTab(t.dataset.tabgo);
+    });
+    $$('.tab').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+    $('#connPill').addEventListener('click', () => goStep(2));
 
+    // STEP 1
+    $$('.mcu').forEach((b) => b.addEventListener('click', () => {
+      ls.set('kbmm.board', b.dataset.mcu);
+      project.meta.target = BOARDS[b.dataset.mcu].target;
+      fillMetaForm();
+      scheduleSave();
+      renderBoardCards();
+    }));
+    $('#btnFlashProbe').addEventListener('click', flashProbe);
+    $('#btnDemo1').addEventListener('click', () => { connectDemo(); goStep(3); });
+
+    // STEP 2
     $('#btnConnect').addEventListener('click', () => connectSerial());
-    $('#btnDemo').addEventListener('click', connectDemo);
+    $('#btnDemo').addEventListener('click', () => { connectDemo(); goStep(3); });
     $('#btnDisconnect').addEventListener('click', () => { if (device) device.close(); });
+
+    // STEP 3
     $('#optDemoNoDiode').addEventListener('change', (e) => { if (device && device.kind === 'demo') device.noDiode = e.target.checked; });
     $('#optAutoAdd').addEventListener('change', () => renderBoard());
     $('#btnNewRow').addEventListener('click', newRow);
+    $('#btnImportKle2').addEventListener('click', openFile);
+
+    // STEP 5
+    $('#optLearn').addEventListener('change', (e) => setLearn(e.target.checked));
+    $('#btnGuessKc').addEventListener('click', guessKeycodes);
+
+    // STEP 6
+    ['#metaName', '#metaManufacturer', '#metaMaintainer', '#metaVid', '#metaPid', '#metaTarget'].forEach((s) => {
+      $(s).addEventListener('change', readMetaForm);
+    });
+    $$('[data-export]').forEach((b) => b.addEventListener('click', () => doExport(b.dataset.export)));
+    $('#btnFlashFile').addEventListener('click', () => pickFirmwareFile('qmk'));
+    $('#btnSaveProject').addEventListener('click', saveProject);
+
+    // ツールバー
     $('#btnAddKey').addEventListener('click', () => {
       pushUndo();
       const c = project.cursor;
@@ -1199,14 +2052,7 @@
       refresh();
     });
     $('#btnDelete').addEventListener('click', deleteSelected);
-    $('#btnUnassign').addEventListener('click', () => {
-      const keys = selectedKeys().filter((k) => k.pins);
-      if (!keys.length) { toast('スイッチが割り当てられたキーを選択してください'); return; }
-      pushUndo();
-      keys.forEach((k) => { k.pins = null; k.dirs = {}; });
-      refresh();
-      toast('割り当てを解除しました。選択したままスイッチを押すと再割り当てできます。');
-    });
+    $('#btnUnassign').addEventListener('click', unassignSelected);
     $('#btnTall').addEventListener('click', () => {
       const keys = selectedKeys();
       if (!keys.length) { toast('先にキーを選択してください'); return; }
@@ -1218,42 +2064,29 @@
     $('#btnRotR').addEventListener('click', () => rotate(15));
     $('#btnUndo').addEventListener('click', undo);
     $('#btnRedo').addEventListener('click', redo);
-    $('#btnLearn').addEventListener('click', () => {
-      learnMode = !learnMode;
-      $('#btnLearn').classList.toggle('on', learnMode);
-      $('#learnBanner').hidden = !learnMode;
-      if (learnMode && !singleSelected()) {
-        const first = orderedKeys()[0];
-        if (first) selection = new Set([first.id]);
-        refresh();
-      }
-      $('#canvasWrap').focus({ preventScroll: true });
-    });
-    $('#btnGuessKc').addEventListener('click', guessKeycodes);
     $('#btnZoomIn').addEventListener('click', () => { zoom = Math.min(2, rnd(zoom + 0.1)); refresh(); });
     $('#btnZoomOut').addEventListener('click', () => { zoom = Math.max(0.4, rnd(zoom - 0.1)); refresh(); });
 
+    // ファイル
     $('#btnNew').addEventListener('click', () => {
+      $('#fileMenu').hidden = true;
       if (project.keys.length && !confirm('現在の作業内容を破棄して新規作成しますか？ (必要なら先に「保存」してください)')) return;
-      const pins = project.pins, mcu = project.mcu;
+      const pins = project.pins, mcu = project.mcu, target = project.meta.target;
       project = newProject();
       project.pins = pins.map((p) => Object.assign({}, p, { disabled: false }));
       project.mcu = mcu;
-      if (mcu === 'RP2040') project.meta.target = 'rp2040';
+      project.meta.target = target;
       undoStack = []; redoStack = [];
       selection = new Set();
       fillMetaForm();
       refresh();
+      goStep(device && device.ready ? 3 : 1);
     });
-    $('#btnOpen').addEventListener('click', () => openFile('open'));
-    $('#btnSave').addEventListener('click', saveProject);
-    $('#btnImportKle').addEventListener('click', () => openFile('kle'));
+    $('#btnOpen').addEventListener('click', () => { $('#fileMenu').hidden = true; openFile(); });
+    $('#btnSave').addEventListener('click', () => { $('#fileMenu').hidden = true; saveProject(); });
+    $('#btnImportKle').addEventListener('click', () => { $('#fileMenu').hidden = true; openFile(); });
 
-    ['#metaName', '#metaManufacturer', '#metaMaintainer', '#metaVid', '#metaPid', '#metaTarget'].forEach((s) => {
-      $(s).addEventListener('change', readMetaForm);
-    });
-    document.querySelectorAll('[data-export]').forEach((b) => b.addEventListener('click', () => doExport(b.dataset.export)));
-
+    // モーダル
     $('#modalClose').addEventListener('click', closeModal);
     $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
     $('#modalCopy').addEventListener('click', async () => {
@@ -1261,21 +2094,37 @@
     });
     $('#modalDownload').addEventListener('click', () => download(modalPayload.filename, modalPayload.text,
       modalPayload.filename.endsWith('.c') ? 'text/plain' : 'application/json'));
+    $('#flashClose').addEventListener('click', closeFlash);
 
+    // ようこそ
+    $('#btnHelp').addEventListener('click', openWelcome);
+    $('#btnWelcomeStart').addEventListener('click', () => { closeWelcome(); goStep(project.keys.length ? step : 1); });
+    $('#btnWelcomeDemo').addEventListener('click', () => { closeWelcome(); connectDemo(); goStep(3); });
+    $('#welcome').addEventListener('click', (e) => { if (e.target.id === 'welcome') closeWelcome(); });
+
+    setConn('none', '未接続', 'キーボードを USB でつないでください');
     initDesktop();
+    initSerial();
     initBoardEvents();
     initKeyboard();
     initFiles();
     fillMetaForm();
+    renderBoardCards();
+    setTab(tab);
     refresh();
+    goStep(step);
+    if (!ls.get('kbmm.welcomed', false)) openWelcome();
   }
 
   // テスト用に一部を公開
   window.KBMM = {
     get project() { return project; },
     get inference() { return inference; },
+    get step() { return step; },
     importKleText: importKleText,
     handleLine: onDeviceLine,
+    goStep: goStep,
+    flashFirmware: flashFirmware,
   };
 
   init();

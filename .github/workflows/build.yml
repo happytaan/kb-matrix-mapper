@@ -1,6 +1,7 @@
 name: Build
 
 # main への push / PR: テストとビルドの確認
+# main への push: ブラウザ版 (app/ と KBProbe のビルド済みファイル) を GitHub Pages に公開
 # リリース (Windows / macOS / Linux 版とファームウェアを Releases に公開) は次のどちらか:
 #   - Actions → Build → Run workflow で、バージョン (例: 0.1.0) を入力して実行
 #   - v* のタグを push
@@ -104,6 +105,36 @@ jobs:
             dist/*.deb
             !dist/__uninstaller*
           if-no-files-found: error
+
+  pages:
+    name: Web version (GitHub Pages)
+    # 非公開リポジトリでは (無料プランだと) GitHub Pages を使えないため、公開リポジトリの main のときだけ動かす
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    needs: [test, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      # ブラウザ版の「KBProbe を書き込む」で使う
+      - uses: actions/download-artifact@v8
+        with:
+          name: firmware
+          path: app/firmware
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: app
+      - id: deployment
+        uses: actions/deploy-pages@v5
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''

@@ -8,6 +8,7 @@ const Matrix = require(js('matrix.js'));
 const Keycodes = require(js('keycodes.js'));
 const Ex = require(js('exporters.js'));
 const Zip = require(js('zip.js'));
+const Flash = require(js('flash.js'));
 
 let passed = 0;
 function test(name, fn) {
@@ -131,8 +132,51 @@ test('マトリクス: GND 直結', () => {
   ];
   const inf = Matrix.infer(keys);
   assert.strictEqual(inf.mode, 'direct');
-  assert.deepStrictEqual(inf.cols, [3, 5]);
-  assert.deepStrictEqual(inf.pos[1], [0, 1]);
+  assert.deepStrictEqual(inf.cols, [5, 3], '既定は反応した順');
+  assert.deepStrictEqual(inf.pos[1], [0, 0]);
+  assert.deepStrictEqual(Matrix.infer(keys, { order: 'position' }).cols, [3, 5]);
+  assert.deepStrictEqual(Matrix.infer(keys, { order: 'pin' }).cols, [3, 5]);
+});
+
+test('マトリクス: キーを動かしても行・列の番号は変わらない (反応した順)', () => {
+  const keys = grid();
+  keys.forEach((k, i) => { k.detect = i + 1; });
+  const before = Matrix.infer(keys);
+  // キーをばらばらに動かす
+  keys.forEach((k, i) => { k.x = (i * 7) % 13; k.y = (i * 5) % 11; });
+  const after = Matrix.infer(keys);
+  assert.deepStrictEqual(after.rows, before.rows);
+  assert.deepStrictEqual(after.cols, before.cols);
+  keys.forEach((k) => assert.deepStrictEqual(after.pos[k.id], before.pos[k.id]));
+  assert.strictEqual(after.diode, 'COL2ROW');
+});
+
+test('マトリクス: 反応した順で番号を付ける', () => {
+  const keys = grid();
+  // 右下から逆順に押した場合
+  keys.slice().reverse().forEach((k, i) => { k.detect = i + 1; });
+  const inf = Matrix.infer(keys);
+  assert.deepStrictEqual(inf.rows, [12, 11, 10]);
+  assert.deepStrictEqual(inf.cols, [3, 2, 1, 0]);
+  // ピン順 / 位置順
+  assert.deepStrictEqual(Matrix.infer(keys, { order: 'pin' }).rows, [10, 11, 12]);
+  assert.deepStrictEqual(Matrix.infer(keys, { order: 'position' }).cols, [0, 1, 2, 3]);
+});
+
+test('マトリクス: 手動の並び順', () => {
+  const keys = grid();
+  const inf = Matrix.infer(keys, { order: 'manual', manualRows: [12, 10], manualCols: [2] });
+  assert.deepStrictEqual(inf.rows, [12, 10, 11]);
+  assert.deepStrictEqual(inf.cols, [2, 0, 1, 3]);
+});
+
+test('マトリクス: 行と列はピンの本数で決める (位置は使わない)', () => {
+  // 列を縦に、行を横に並べてしまっても、ピンが少ない側 (3 本) が行になる
+  const keys = grid();
+  keys.forEach((k) => { const x = k.x; k.x = k.y; k.y = x; });
+  const inf = Matrix.infer(keys);
+  assert.deepStrictEqual(inf.rows, [10, 11, 12]);
+  assert.strictEqual(inf.diode, 'COL2ROW');
 });
 
 function project(keys) {
@@ -205,4 +249,154 @@ test('ZIP: 作成したファイルを展開できる', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));
+// ------------------------------------------------------------ 書き込み (仮想の Caterina ブートローダー)
+const asyncTests = [];
+function atest(name, fn) { asyncTests.push([name, fn]); }
+
+/** Caterina.c の AVR109 処理を真似た仮想ブートローダー */
+class FakeCaterina {
+  constructor(opts) {
+    opts = opts || {};
+    this.flash = new Uint8Array(32768).fill(0xFF);
+    this.flash.set(Uint8Array.from({ length: 100 }, (_, i) => i), 0);   // 古いファームウェアの残り
+    this.bootStart = 28672;
+    this.addr = 0;
+    this.inq = [];
+    this.out = [];
+    this.log = [];
+    this.corrupt = opts.corrupt;
+  }
+  async write(bytes) { bytes.forEach((b) => this.inq.push(b)); this.run(); }
+  async read(n) {
+    if (this.out.length < n) throw new Flash.Timeout('timeout (want ' + n + ', have ' + this.out.length + ')');
+    return Uint8Array.from(this.out.splice(0, n));
+  }
+  need(n) { return this.inq.length >= n; }
+  run() {
+    for (;;) {
+      if (!this.inq.length) return;
+      const c = String.fromCharCode(this.inq[0]);
+      const r = (...b) => b.forEach((x) => this.out.push(typeof x === 'string' ? x.charCodeAt(0) : x));
+      if (c === 'S') { this.inq.shift(); 'CATERIN'.split('').forEach((ch) => r(ch)); }
+      else if (c === 'V') { this.inq.shift(); r('1', '0'); }
+      else if (c === 'b') { this.inq.shift(); r('Y', 0x00, 0x80); }
+      else if (c === 's') { this.inq.shift(); r(0x87, 0x95, 0x1E); }
+      else if (c === 'P' || c === 'L' || c === 'E') { this.inq.shift(); this.log.push(c); r(0x0D); }
+      else if (c === 'e') {
+        this.inq.shift();
+        for (let a = 0; a < this.bootStart; a++) this.flash[a] = 0xFF;
+        this.log.push('e'); r(0x0D);
+      } else if (c === 'A') {
+        if (!this.need(3)) return;
+        const [, hi, lo] = this.inq.splice(0, 3);
+        this.addr = (hi << 9) | (lo << 1);
+        r(0x0D);
+      } else if (c === 'B' || c === 'g') {
+        if (!this.need(4)) return;
+        const size = (this.inq[1] << 8) | this.inq[2];
+        const mem = String.fromCharCode(this.inq[3]);
+        if (mem !== 'F') throw new Error('memtype ' + mem);
+        if (c === 'g') {
+          this.inq.splice(0, 4);
+          for (let i = 0; i < size; i++) r(this.flash[this.addr + i] ^ (this.corrupt && this.addr + i === this.corrupt ? 1 : 0));
+          this.addr += size;
+        } else {
+          if (!this.need(4 + size)) return;
+          const data = this.inq.splice(0, 4 + size).slice(4);
+          const pageStart = this.addr & ~127;
+          if (this.addr % 128) throw new Error('page not aligned');
+          if (pageStart >= this.bootStart) throw new Error('write into bootloader');
+          for (let i = 0; i < 128; i++) this.flash[pageStart + i] = 0xFF;   // boot_page_erase
+          data.forEach((d, i) => { this.flash[this.addr + i] = d; });
+          this.addr += size;
+          this.log.push('B' + pageStart);
+          r(0x0D);
+        }
+      } else {
+        this.inq.shift(); r('?');
+      }
+    }
+  }
+}
+
+function toHex(image) {
+  const lines = [];
+  const rec = (addr, type, data) => {
+    const b = [data.length, (addr >> 8) & 0xFF, addr & 0xFF, type].concat(Array.from(data));
+    const sum = (0x100 - (b.reduce((s, x) => s + x, 0) & 0xFF)) & 0xFF;
+    lines.push(':' + b.concat([sum]).map((x) => x.toString(16).toUpperCase().padStart(2, '0')).join(''));
+  };
+  for (let a = 0; a < image.length; a += 16) rec(a, 0, image.subarray(a, Math.min(a + 16, image.length)));
+  rec(0, 1, []);
+  return lines.join('\n') + '\n';
+}
+
+test('HEX: 読み込みとチェックサム', () => {
+  const img = Uint8Array.from({ length: 300 }, (_, i) => (i * 7) & 0xFF);
+  const hex = Flash.parseIntelHex(toHex(img));
+  assert.strictEqual(hex.size, 300);
+  assert.deepStrictEqual(Array.from(hex.data), Array.from(img));
+  assert.throws(() => Flash.parseIntelHex(toHex(img).replace(':10000000', ':10000001')), /チェックサム/);
+  assert.throws(() => Flash.parseIntelHex(':0400000001020304F2\n'), /EOF/);
+  // 拡張リニアアドレス
+  const ext = Flash.parseIntelHex(':020000040000FA\n:02001000AABB89\n:00000001FF\n');
+  assert.strictEqual(ext.size, 0x12);
+  assert.strictEqual(ext.data[0x10], 0xAA);
+  assert.strictEqual(ext.data[0], 0xFF);
+});
+
+test('UF2: 判別', () => {
+  const blk = new Uint8Array(512);
+  const dv = new DataView(blk.buffer);
+  dv.setUint32(0, 0x0A324655, true); dv.setUint32(4, 0x9E5D5157, true); dv.setUint32(508, 0x0AB16F30, true);
+  dv.setUint32(8, 0x2000, true); dv.setUint32(24, 1, true); dv.setUint32(28, 0xE48BFF56, true);
+  assert.ok(Flash.isUf2(blk));
+  assert.strictEqual(Flash.detectFirmware('x.uf2', blk).info.familyName, 'RP2040');
+  assert.strictEqual(Flash.detectFirmware('x.hex', new TextEncoder().encode(':00000001FF\n')).kind, 'hex');
+  assert.throws(() => Flash.detectFirmware('x.bin', new Uint8Array(10)), /\.bin/);
+});
+
+atest('Caterina: 書き込みと検証', async () => {
+  const img = Uint8Array.from({ length: 1000 }, (_, i) => (i * 13 + 5) & 0xFF);
+  img.fill(0xFF, 256, 512);                       // 空きページは書き込まない
+  const dev = new FakeCaterina();
+  const phases = [];
+  const r = await Flash.flashCaterina(dev, img, { onProgress: (p, d, t) => phases.push(p + d + '/' + t) });
+  assert.deepStrictEqual(Array.from(dev.flash.subarray(0, 1000)), Array.from(img));
+  assert.ok(dev.flash.subarray(1000, 28672).every((b) => b === 0xFF));
+  assert.strictEqual(r.chip, 'ATmega32U4');
+  assert.strictEqual(r.pages, 6);
+  assert.deepStrictEqual(dev.log.filter((x) => x[0] === 'B'), ['B0', 'B128', 'B512', 'B640', 'B768', 'B896']);
+  assert.deepStrictEqual(dev.log.filter((x) => x.length === 1), ['P', 'e', 'L', 'E']);
+  assert.ok(phases.includes('write6/6') && phases.includes('verify6/6') && phases.includes('done1/1'));
+});
+
+atest('Caterina: 大きすぎるファームウェアは書き込まない', async () => {
+  const dev = new FakeCaterina();
+  await assert.rejects(Flash.flashCaterina(dev, new Uint8Array(28673).fill(1)), /大きすぎ/);
+  assert.ok(!dev.log.includes('e'));
+});
+
+atest('Caterina: 検証の失敗を検出する', async () => {
+  const dev = new FakeCaterina({ corrupt: 200 });
+  await assert.rejects(Flash.flashCaterina(dev, new Uint8Array(400).fill(0x42)), /検証に失敗/);
+});
+
+atest('Caterina: 実際の QMK ファームウェア (あれば)', async () => {
+  const fs = require('fs');
+  const f = process.env.KBMM_TEST_HEX;
+  if (!f || !fs.existsSync(f)) return;
+  const hex = Flash.parseIntelHex(fs.readFileSync(f, 'utf8'));
+  const dev = new FakeCaterina();
+  const r = await Flash.flashCaterina(dev, hex.data);
+  assert.deepStrictEqual(Array.from(dev.flash.subarray(0, hex.size)), Array.from(hex.data));
+  console.log('     (' + f.split('/').pop() + ': ' + r.bytes + ' バイト, ' + r.pages + ' ページ)');
+});
+
+(async () => {
+  for (const [name, fn] of asyncTests) {
+    try { await fn(); passed++; console.log('ok   ' + name); }
+    catch (e) { console.log('FAIL ' + name + '\n     ' + (e.stack || e)); process.exitCode = 1; }
+  }
+  console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));
+})();

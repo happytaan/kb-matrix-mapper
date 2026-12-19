@@ -23,7 +23,50 @@
   }
 
   function mean(a) { return a.reduce(function (s, v) { return s + v; }, 0) / a.length; }
-  function sqDev(a) { const m = mean(a); return a.reduce(function (s, v) { return s + (v - m) * (v - m); }, 0); }
+
+  /** キーが検出された順番 (detect)。古いデータにはないので id で代用する */
+  function detectOrder(k) { return k.detect != null ? k.detect : 1e6 + (k.id || 0); }
+
+  /** 各ピンが最初に反応した順位 */
+  function pinRanks(keys) {
+    const rank = new Map();
+    keys.slice().sort(function (a, b) { return detectOrder(a) - detectOrder(b); }).forEach(function (k, i) {
+      k.pins.forEach(function (p) { if (p >= 0 && !rank.has(p)) rank.set(p, i); });
+    });
+    return rank;
+  }
+
+  /**
+   * 行 / 列の番号の付け方
+   *   detect   : ピンが最初に反応した順 (既定)
+   *   pin      : マイコンのピンの並び順
+   *   position : キーの位置 (行は上から、列は左から)
+   *   manual   : opts.manualRows / opts.manualCols の順 (含まれないピンは反応した順で後ろに)
+   */
+  function sortPins(list, keys, rank, opts, kind) {
+    const order = opts.order || 'detect';
+    const byRank = function (a, b) { return (rank.has(a) ? rank.get(a) : 1e9) - (rank.has(b) ? rank.get(b) : 1e9) || a - b; };
+    if (order === 'pin') { list.sort(function (a, b) { return a - b; }); return; }
+    if (order === 'position') {
+      const acc = new Map();
+      keys.forEach(function (k) {
+        const c = center(k);
+        k.pins.forEach(function (p) {
+          if (!acc.has(p)) acc.set(p, []);
+          acc.get(p).push(kind === 'rows' ? c[1] : c[0]);
+        });
+      });
+      list.sort(function (a, b) { return mean(acc.get(a)) - mean(acc.get(b)) || byRank(a, b); });
+      return;
+    }
+    if (order === 'manual') {
+      const manual = (kind === 'rows' ? opts.manualRows : opts.manualCols) || [];
+      const at = function (p) { const i = manual.indexOf(p); return i < 0 ? 1e6 : i; };
+      list.sort(function (a, b) { return at(a) - at(b) || byRank(a, b); });
+      return;
+    }
+    list.sort(byRank);
+  }
 
   function infer(keys, opts) {
     opts = opts || {};
@@ -44,13 +87,12 @@
 
     if (direct.length) {
       res.mode = 'direct';
-      const sorted = direct.slice().sort(function (a, b) {
-        const ca = center(a), cb = center(b);
-        return Math.round(ca[1] * 2) - Math.round(cb[1] * 2) || ca[0] - cb[0];
-      });
+      const pinsD = direct.map(function (k) { return k.pins[1]; });
+      sortPins(pinsD, direct, pinRanks(direct), opts, 'cols');
       res.rows = [-1];
-      res.cols = sorted.map(function (k) { return k.pins[1]; });
-      sorted.forEach(function (k, i) { res.pos[k.id] = [0, i]; res.colOfPin[k.pins[1]] = i; });
+      res.cols = pinsD;
+      pinsD.forEach(function (p, i) { res.colOfPin[p] = i; });
+      direct.forEach(function (k) { res.pos[k.id] = [0, res.colOfPin[k.pins[1]]]; });
       return res;
     }
 
@@ -108,27 +150,18 @@
       }
     });
 
-    // ある側を「行」としたときの散らばり (行は y が揃い、列は x が揃うはず)
-    function cost(comp, rowSide) {
-      const byPin = new Map();
-      comp.keys.forEach(function (k) {
-        const c = center(k);
-        k.pins.forEach(function (p) {
-          if (!byPin.has(p)) byPin.set(p, []);
-          byPin.get(p).push(color.get(p) === rowSide ? c[1] : c[0]);
-        });
-      });
-      let s = 0;
-      byPin.forEach(function (vals) { s += sqDev(vals); });
-      return s;
-    }
-
+    // ---- 行と列の向き: キーの位置ではなく、ピンの反応 (ダイオードの向きとピンの本数) で決める
+    //   ・ピンが少ない側を「行」にする (一般的なキーボードは行より列が多い)
+    //   ・同数なら、ダイオードがあれば LOW に駆動した側 (= QMK 既定の COL2ROW)、
+    //     なければ最初に反応したピンがある側を「行」にする
+    const rank = pinRanks(mat);
+    const sideCount = (comp, side) => comp.pins.filter((p) => color.get(p) === side).length;
     const dirComps = comps.filter(function (c) { return c.outSide !== null; });
     let rowsAreOut = true;
     if (dirComps.length) {
-      let cOut = 0, cIn = 0;
-      dirComps.forEach(function (c) { cOut += cost(c, c.outSide); cIn += cost(c, 1 - c.outSide); });
-      rowsAreOut = cOut <= cIn + 1e-9;
+      let nOut = 0, nIn = 0;
+      dirComps.forEach(function (c) { nOut += sideCount(c, c.outSide); nIn += sideCount(c, 1 - c.outSide); });
+      rowsAreOut = nOut <= nIn;
     }
     if (opts.swap) rowsAreOut = !rowsAreOut;
 
@@ -137,24 +170,19 @@
       let rowSide;
       if (comp.outSide !== null) rowSide = rowsAreOut ? comp.outSide : 1 - comp.outSide;
       else {
-        rowSide = cost(comp, 0) <= cost(comp, 1) + 1e-9 ? 0 : 1;
+        const n0 = sideCount(comp, 0), n1 = sideCount(comp, 1);
+        if (n0 !== n1) rowSide = n0 < n1 ? 0 : 1;
+        else {
+          const first = comp.pins.slice().sort(function (a, b) { return rank.get(a) - rank.get(b); })[0];
+          rowSide = color.get(first);
+        }
         if (opts.swap) rowSide = 1 - rowSide;
       }
       comp.pins.forEach(function (p) { (color.get(p) === rowSide ? rowPins : colPins).push(p); });
     });
 
-    // 行は上から、列は左から並べる
-    const ys = new Map(), xs = new Map();
-    mat.forEach(function (k) {
-      const c = center(k);
-      k.pins.forEach(function (p) {
-        if (!ys.has(p)) { ys.set(p, []); xs.set(p, []); }
-        ys.get(p).push(c[1]);
-        xs.get(p).push(c[0]);
-      });
-    });
-    rowPins.sort(function (a, b) { return mean(ys.get(a)) - mean(ys.get(b)) || a - b; });
-    colPins.sort(function (a, b) { return mean(xs.get(a)) - mean(xs.get(b)) || a - b; });
+    sortPins(rowPins, mat, rank, opts, 'rows');
+    sortPins(colPins, mat, rank, opts, 'cols');
 
     res.mode = 'matrix';
     res.rows = rowPins;

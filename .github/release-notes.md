@@ -9,6 +9,8 @@
 
 ### KBProbe ファームウェア (キーボードの MCU に最初に書き込む)
 
+アプリの **STEP 1「準備」→「KBProbe を書き込む」** から書き込めます (アプリに同梱済み)。手動で書き込む場合は次のファイルを使います。
+
 | ボード | ファイル | 書き込み方 |
 | --- | --- | --- |
 | Pro Micro (ATmega32U4, 5V/16MHz) | `kbprobe-promicro-atmega32u4.hex` | [QMK Toolbox](https://github.com/qmk/qmk_toolbox) で書き込み (リセットを 2 回押してブートローダーに入れる) |
