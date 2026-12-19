@@ -204,15 +204,13 @@ npm run dist
 
 ### リリース
 
-`v` で始まるタグを push すると、GitHub Actions が Windows / macOS / Linux 版と KBProbe の `.hex` / `.uf2` をビルドし、
-Releases に公開します。`main` に push すると、ブラウザ版が GitHub Pages に公開されます。
+GitHub の **Actions → Build → Run workflow** で、リリースするバージョン (例: `0.2.0`) を入力して実行すると、
+Windows / macOS / Linux 版と KBProbe の `.hex` / `.uf2` をビルドして Releases に公開します。
+`v` で始まるタグを push しても同じです。`main` に push すると、ブラウザ版が GitHub Pages に公開されます。
 
 GitHub Pages を使うには、リポジトリを公開 (Public) にしたうえで、Settings → Pages → Build and deployment の
 Source を **GitHub Actions** にしてください (非公開リポジトリの間は Pages の公開処理はスキップされます)。
 
-```bash
-git tag v0.1.0 && git push origin v0.1.0
-```
 
 ## ライセンス
 

@@ -1,13 +1,20 @@
 name: Build
 
 # main への push / PR: テストとビルドの確認
-# v* のタグを push: Windows / macOS / Linux 版とファームウェアを Releases に公開
+# リリース (Windows / macOS / Linux 版とファームウェアを Releases に公開) は次のどちらか:
+#   - Actions → Build → Run workflow で、バージョン (例: 0.1.0) を入力して実行
+#   - v* のタグを push
 on:
   push:
     branches: [main]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'リリースするバージョン (例: 0.1.0)。空欄ならビルドの確認だけ'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -77,10 +84,14 @@ jobs:
         with:
           name: firmware
           path: firmware/prebuilt
-      - name: Use tag as version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Set release version
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
         shell: bash
-        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="${VERSION_INPUT#v}"; fi
+          npm version "$v" --no-git-tag-version --allow-same-version
       - name: Build
         run: npx electron-builder ${{ matrix.target }} --publish never
       - uses: actions/upload-artifact@v7
@@ -95,12 +106,22 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
     needs: desktop
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Decide tag
+        id: tag
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; else tag="v${VERSION_INPUT#v}"; fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::バージョンは 0.1.0 のような形式で入力してください: $tag"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -112,6 +133,9 @@ jobs:
           ls -l release
       - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: KB Matrix Mapper ${{ steps.tag.outputs.tag }}
           files: release/*
           generate_release_notes: true
           body_path: .github/release-notes.md
