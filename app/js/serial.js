@@ -51,9 +51,10 @@
 
     async close() {
       this.closing = true;
-      try { if (this.reader) await this.reader.cancel(); } catch (e) { /* noop */ }
-      try { await this.pipe; } catch (e) { /* noop */ }
-      try { await this.port.close(); } catch (e) { /* noop */ }
+      const wait = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms))]);
+      try { if (this.reader) await wait(this.reader.cancel(), 1000); } catch (e) { /* noop */ }
+      try { await wait(this.pipe, 1000); } catch (e) { /* noop */ }
+      try { await wait(this.port.close(), 1500); } catch (e) { /* noop */ }
       this.onClose();
     }
   }

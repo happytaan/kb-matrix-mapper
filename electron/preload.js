@@ -13,10 +13,17 @@ contextBridge.exposeInMainWorld('kbmmDesktop', {
   choosePort(portId) {
     ipcRenderer.send('serial:choose', portId || '');
   },
-  /** 書き込み用: ブートローダーのポート (ids: ['2341:0036', ...]) が現れたら自動で選ぶ。
-   *  画面側の window.__kbmmRequestBootPort() 経由で requestPort() が完了する */
-  requestBootloaderPort: (ids, timeoutMs) => ipcRenderer.invoke('serial:request-bootloader', { ids: ids, timeoutMs: timeoutMs }),
+  /** 今あるシリアルポートの一覧 [{portId, portName, vendorId, productId, ...}] */
+  listPorts: () => ipcRenderer.invoke('serial:list'),
+  /** 書き込み用: ブートローダーのポートが現れたら自動で選ぶ。
+   *  opts: { exclude: ['2341:8036', ...], known: [書き込み前からあった portId], timeoutMs }
+   *  画面側の window.__kbmmRequestBootPort() 経由で requestPort() が完了する。結果: { ok, port } */
+  requestBootloaderPort: (opts) => ipcRenderer.invoke('serial:request-bootloader', opts),
   cancelBootloaderPort: () => ipcRenderer.send('serial:cancel-bootloader'),
+  /** 書き込み中に見えたポートのログ */
+  onSerialLog(cb) {
+    ipcRenderer.on('serial:log', (event, text) => cb(text));
+  },
   openFirmwareFolder: () => ipcRenderer.invoke('app:open-firmware'),
   info: () => ipcRenderer.invoke('app:info'),
 

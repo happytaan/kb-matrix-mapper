@@ -9,6 +9,7 @@ const Keycodes = require(js('keycodes.js'));
 const Ex = require(js('exporters.js'));
 const Zip = require(js('zip.js'));
 const Flash = require(js('flash.js'));
+const UsbIds = require(js('usbids.js'));
 
 let passed = 0;
 function test(name, fn) {
@@ -232,6 +233,35 @@ test('キーコード: 刻印からの推測', () => {
   assert.strictEqual(Keycodes.guessFromLegend('Shift', 2.75, true), 'KC_RSFT');
   assert.strictEqual(Keycodes.guessFromLegend('', 6.25), 'KC_SPC');
   assert.strictEqual(Keycodes.guessFromLegend('<\n,', 1), 'KC_COMM');
+});
+
+test('USB: Electron の 10 進の VID/PID でブートローダーを見分ける', () => {
+  assert.strictEqual(UsbIds.key('9025', '54'), '2341:0036');
+  assert.strictEqual(UsbIds.key(0x1B4F, 0x9205), '1B4F:9205');
+  assert.strictEqual(UsbIds.key('0x2341', '0x8036'), '2341:8036');
+  assert.ok(UsbIds.isBootloader('9025', '54'));
+  assert.ok(!UsbIds.isBootloader('9025', String(0x8036)));
+  assert.strictEqual(UsbIds.key('', '54'), '');
+});
+
+test('USB: 書き込み先のブートローダーを選ぶ', () => {
+  const P = (id, vid, pid) => ({ portId: id, portName: id, vendorId: vid == null ? '' : String(vid), productId: pid == null ? '' : String(pid) });
+  const probe = P('kbprobe', 0x2341, 0x8036);
+  const uno = P('uno', 0x2341, 0x0043);          // 前からつながっている別の Arduino
+  const com1 = P('com1');
+  // 既知のブートローダー
+  assert.strictEqual(UsbIds.pickBootPort([probe, com1, P('boot', 0x2341, 0x0036)]).portId, 'boot');
+  // KBProbe 自身は選ばない
+  assert.strictEqual(UsbIds.pickBootPort([probe, com1], { exclude: ['2341:8036'] }), null);
+  // 見知らぬ PID (同じメーカー) は、待ち始めてから現れたものだけ
+  assert.strictEqual(UsbIds.pickBootPort([uno, com1], { known: ['uno', 'com1'] }), null);
+  assert.strictEqual(UsbIds.pickBootPort([uno, P('new', 0x1B4F, 0x9210)], { known: ['uno'] }).portId, 'new');
+  // 既知のブートローダーが優先
+  assert.strictEqual(UsbIds.pickBootPort([P('new', 0x1B4F, 0x9210), P('sf', 0x1B4F, 0x9205)], { known: [] }).portId, 'sf');
+  // スケッチ側の ID (SparkFun 9206 など) は選ばない
+  assert.strictEqual(UsbIds.pickBootPort([P('sfapp', 0x1B4F, 0x9206)], { known: [] }), null);
+  // 他メーカー (CH340 など) は選ばない
+  assert.strictEqual(UsbIds.pickBootPort([P('ch340', 0x1A86, 0x7523)], { known: [] }), null);
 });
 
 test('ZIP: 作成したファイルを展開できる', () => {

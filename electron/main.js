@@ -9,13 +9,17 @@ const path = require('path');
 
 const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
 const ROOT = path.join(__dirname, '..');
+const UsbIds = require(path.join(ROOT, 'app', 'js', 'usbids.js'));
 
 let win = null;
 let pendingPortCallback = null;
 let lastPortList = [];
 // 書き込み時: ブートローダーのポートが現れたら自動で選ぶ
-let autoBoot = null;        // { ids: Set('2341:0036', ...), until }
+let autoBoot = null;        // { opts: {exclude, known}, until, chosen }
 let pendingAuto = null;     // { callback, timer }
+let autoCancelled = false;
+let listMode = null;        // ポート一覧の取得中: { list }
+let lastAutoList = '';
 
 function portInfo(p) {
   return {
@@ -28,22 +32,14 @@ function portInfo(p) {
   };
 }
 
-/** Electron が渡す vendorId / productId (10 進の文字列) → 'VVVV:PPPP' */
-function usbKey(p) {
-  const n = (v) => {
-    if (v == null || v === '') return null;
-    const x = /^0x/i.test(String(v)) ? parseInt(v, 16) : parseInt(v, 10);
-    return isFinite(x) ? x.toString(16).toUpperCase().padStart(4, '0') : null;
-  };
-  const v = n(p.vendorId), d = n(p.productId);
-  return v && d ? v + ':' + d : '';
+/** 書き込み先のブートローダーを一覧から選ぶ (なければ null) */
+function pickAutoBoot(list) {
+  if (!autoBoot) return null;
+  if (process.env.KBMM_TEST_ANYPORT) return list[0] || null;   // テスト用 (実機のブートローダーがない環境)
+  return UsbIds.pickBootPort(list, autoBoot.opts);
 }
 
-function isAutoBootPort(p) {
-  if (!autoBoot) return false;
-  if (process.env.KBMM_TEST_ANYPORT) return true;     // テスト用 (実機のブートローダーがない環境)
-  return autoBoot.ids.has(usbKey(p));
-}
+function autoLog(text) { send('serial:log', text); }
 
 function finishAuto(portId) {
   if (!pendingAuto) return;
@@ -52,6 +48,14 @@ function finishAuto(portId) {
   pendingAuto = null;
   cb(portId || '');
 }
+
+function chooseAuto(port, callback) {
+  autoBoot.chosen = portInfo(port);
+  autoLog('ブートローダーを選びました: ' + UsbIds.describe(port));
+  callback(port.portId);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function firmwareDir() {
   return app.isPackaged ? path.join(process.resourcesPath, 'firmware') : path.join(ROOT, 'firmware');
@@ -85,11 +89,19 @@ function createWindow() {
   // navigator.serial.requestPort() が呼ばれたとき: 画面側のポート選択ダイアログに一覧を渡す
   ses.on('select-serial-port', (event, portList, webContents, callback) => {
     event.preventDefault();
+    if (listMode) {
+      // ポートの一覧だけを取得する (何も選ばない)
+      listMode.list = portList.map(portInfo);
+      callback('');
+      return;
+    }
     if (autoBoot) {
       // 書き込み中: ブートローダーのポートを待って自動で選ぶ (画面には一覧を出さない)
       finishAuto('');
-      const found = portList.find(isAutoBootPort);
-      if (found) { callback(found.portId); return; }
+      const desc = portList.map(UsbIds.describe).join(', ') || 'なし';
+      if (desc !== lastAutoList) { lastAutoList = desc; autoLog('ポート: ' + desc); }
+      const found = pickAutoBoot(portList);
+      if (found) { chooseAuto(found, callback); return; }
       const left = Math.max(0, autoBoot.until - Date.now());
       pendingAuto = { callback: callback, timer: setTimeout(() => finishAuto(''), left) };
       return;
@@ -100,12 +112,22 @@ function createWindow() {
     webContents.send('serial:ports', lastPortList);
   });
   ses.on('serial-port-added', (event, port) => {
-    if (pendingAuto && isAutoBootPort(port)) { finishAuto(port.portId); return; }
+    if (pendingAuto && autoBoot) {
+      autoLog('ポートが現れました: ' + UsbIds.describe(port));
+      if (pickAutoBoot([port])) {
+        const cb = pendingAuto.callback;
+        clearTimeout(pendingAuto.timer);
+        pendingAuto = null;
+        chooseAuto(port, cb);
+      }
+      return;
+    }
     if (!pendingPortCallback) return;
     lastPortList = lastPortList.filter((p) => p.portId !== port.portId).concat([portInfo(port)]);
     send('serial:ports', lastPortList);
   });
   ses.on('serial-port-removed', (event, port) => {
+    if (pendingAuto && autoBoot) autoLog('ポートが消えました: ' + UsbIds.describe(port));
     if (!pendingPortCallback) return;
     lastPortList = lastPortList.filter((p) => p.portId !== port.portId);
     send('serial:ports', lastPortList);
@@ -141,23 +163,55 @@ ipcMain.on('serial:choose', (event, portId) => {
   pendingPortCallback = null;
 });
 
-// ブートローダーのポートを自動で選んで navigator.serial.requestPort() を完了させる。
-// requestPort() はユーザー操作の中でしか呼べないため、userGesture 付きで画面側の関数を呼び出す。
-ipcMain.handle('serial:request-bootloader', async (event, { ids, timeoutMs }) => {
-  if (!win || event.sender !== win.webContents) return false;
-  finishAuto('');
-  autoBoot = { ids: new Set(ids || []), until: Date.now() + Math.min(Math.max(timeoutMs || 30000, 1000), 120000) };
+// requestPort() はユーザー操作の中でしか呼べないため、userGesture 付きで画面側の関数を呼び出す
+function requestPortInPage() {
+  return win.webContents.executeJavaScript('window.__kbmmRequestBootPort ? window.__kbmmRequestBootPort() : false', true)
+    .then((r) => !!r, () => false);
+}
+
+// 今あるシリアルポートの一覧 (書き込み前の記録とログ用)
+ipcMain.handle('serial:list', async (event) => {
+  if (!win || event.sender !== win.webContents || autoBoot || listMode) return [];
+  listMode = { list: [] };
   try {
-    return !!(await win.webContents.executeJavaScript(
-      'window.__kbmmRequestBootPort ? window.__kbmmRequestBootPort() : false', true));
-  } catch (e) {
-    return false;
+    await requestPortInPage();
+    return listMode.list;
+  } finally {
+    listMode = null;
+  }
+});
+
+// ブートローダーのポートが現れたら自動で選んで navigator.serial.requestPort() を完了させる。
+// 取りこぼしがないよう、数秒ごとに一覧を取り直す (そのたびに select-serial-port で全ポートが渡される)。
+ipcMain.handle('serial:request-bootloader', async (event, opts) => {
+  if (!win || event.sender !== win.webContents) return { ok: false };
+  opts = opts || {};
+  finishAuto('');
+  autoCancelled = false;
+  lastAutoList = '';
+  const deadline = Date.now() + Math.min(Math.max(opts.timeoutMs || 30000, 1000), 180000);
+  const pickOpts = {
+    exclude: (opts.exclude || []).map(String),
+    known: (opts.known || []).map(String),
+  };
+  try {
+    while (!autoCancelled && Date.now() < deadline) {
+      autoBoot = { opts: pickOpts, until: Math.min(deadline, Date.now() + 3000), chosen: null };
+      const ok = await requestPortInPage();
+      const chosen = autoBoot && autoBoot.chosen;
+      autoBoot = null;
+      finishAuto('');
+      if (ok) return { ok: true, port: chosen };
+      if (chosen) return { ok: false, error: 'ポートを選びましたが requestPort が完了しませんでした', port: chosen };
+      await sleep(150);
+    }
+    return { ok: false, cancelled: autoCancelled };
   } finally {
     autoBoot = null;
     finishAuto('');
   }
 });
-ipcMain.on('serial:cancel-bootloader', () => finishAuto(''));
+ipcMain.on('serial:cancel-bootloader', () => { autoCancelled = true; finishAuto(''); });
 
 ipcMain.handle('app:open-firmware', async () => (await shell.openPath(firmwareDir())) || '');
 ipcMain.handle('app:info', () => ({ version: app.getVersion(), repoUrl: REPO_URL, platform: process.platform }));
@@ -203,8 +257,6 @@ function findUf2Drives() {
   }
   return found;
 }
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 ipcMain.handle('uf2:drives', () => findUf2Drives());
 
@@ -336,11 +388,14 @@ ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, f.content);
   }
+  // 前回のビルド結果 (別のボード向けの .uf2 など) を取り違えないよう、先に消しておく
+  const stem = 'kbmm_' + kb + '_' + keymap;
+  const outputs = ['.uf2', '.hex', '.bin'].map((e) => path.join(info.qmkHome, stem + e));
+  for (const f of outputs) { try { fs.rmSync(f, { force: true }); } catch (e) { /* noop */ } }
   send('qmk:log', '$ qmk compile -kb kbmm/' + kb + ' -km ' + keymap + '\n');
   const jobs = String(Math.max(1, Math.min(8, os.cpus().length)));
   const r = await runQmk(q, ['compile', '-kb', 'kbmm/' + kb, '-km', keymap, '-j', jobs], info.qmkHome, (t) => send('qmk:log', t));
-  const stem = 'kbmm_' + kb + '_' + keymap;
-  const out = ['.uf2', '.hex', '.bin'].map((e) => path.join(info.qmkHome, stem + e)).find(exists);
+  const out = outputs.find(exists);
   if (r.code !== 0 || !out) return { ok: false, error: 'ビルドに失敗しました (ログを確認してください)', log: r.out };
   return { ok: true, name: path.basename(out), path: out, data: new Uint8Array(fs.readFileSync(out)) };
 });

@@ -282,19 +282,13 @@
     0x1A86: 'CH340 USB シリアル', 0x0403: 'FTDI USB シリアル', 0x10C4: 'CP210x USB シリアル',
   };
   const PROBE_VIDS = new Set([0x2341, 0x2A03, 0x1B4F, 0x2E8A, 0x239A]);
-  // Pro Micro 等の書き込み待ち (Caterina ブートローダー)
-  const BOOTLOADERS = new Set(['2341:0036', '2341:0037', '2A03:0036', '2A03:0037', '1B4F:9203', '1B4F:9205', '239A:000C', '239A:000D', '239A:000E']);
-  const BOOT_VENDORS = [0x2341, 0x2A03, 0x1B4F, 0x239A];
-
-  function usbId(v) {
-    if (typeof v === 'number') return v;
-    if (v == null || v === '') return null;
-    const s = String(v).trim();
-    const n = /^0x/i.test(s) ? parseInt(s, 16) : parseInt(s, 10);
-    return isFinite(n) ? n : null;
-  }
-  function hexId(n) { return n == null ? '????' : n.toString(16).toUpperCase().padStart(4, '0'); }
-  function isBootloader(vid, pid) { return vid != null && BOOTLOADERS.has(hexId(vid) + ':' + hexId(pid)); }
+  // Pro Micro 等の書き込み待ち (Caterina ブートローダー) の VID:PID は usbids.js で管理する
+  const Usb = window.UsbIds;
+  const usbId = Usb.num;
+  const hexId = Usb.hex4;
+  const isBootloader = Usb.isBootloader;
+  // ブラウザ版のポート選択で、既知のブートローダーだけを一覧に出す条件
+  const BOOT_FILTERS = Usb.BOOTLOADERS.map((k) => ({ usbVendorId: parseInt(k.slice(0, 4), 16), usbProductId: parseInt(k.slice(5), 16) }));
   function portIds(port) { const i = port && port.getInfo ? port.getInfo() : {}; return { vid: i.usbVendorId, pid: i.usbProductId }; }
   function probeKey(vid, pid) { return vid == null ? '' : hexId(vid) + ':' + hexId(pid); }
   function knownProbes() { return ls.get('kbmm.knownProbes', []); }
@@ -1430,6 +1424,7 @@
       W.bar(0);
       W.actions([]);
       W.closable(true);
+      W.t0 = Date.now();
       $('#flashModal').hidden = false;
     },
     step(id, state) {
@@ -1454,6 +1449,8 @@
         el.appendChild(b);
       });
     },
+    /** 経過時間付きでログに書く (書き込みの各段階。時間切れの原因を調べるため) */
+    ev(text) { W.log('[+' + ((Date.now() - W.t0) / 1000).toFixed(1) + 's] ' + text); },
     log(text) {
       const el = $('#flashLog');
       el.textContent += text.endsWith('\n') ? text : text + '\n';
@@ -1464,10 +1461,13 @@
     fail(html, actions) {
       W.failActive();
       W.bar(100, 'err');
-      W.msg('<div class="msg err">' + html + '</div>');
-      W.actions((actions || []).concat([{ label: '閉じる', onClick: closeFlash }]));
+      W.msg('<div class="msg err">' + html + '</div><div class="hint">うまくいかないときは「ログをコピー」で詳しいログをコピーし、' +
+        '<a href="' + REPO_URL + '/issues" target="_blank" rel="noopener">Issues</a> などに貼り付けて相談してください。</div>');
+      W.actions((actions || []).concat([{ label: 'ログをコピー', icon: 'copy', onClick: copyFlashLog }, { label: '閉じる', onClick: closeFlash }]));
       W.closable(true);
+      $('#flashLog').parentElement.open = true;
     },
+    t0: Date.now(),
     canClose: true,
   };
 
@@ -1479,12 +1479,37 @@
   }
   function check(j) { if (j.cancelled) throw new Cancelled(); }
 
+  async function copyFlashLog() {
+    const text = $('#flashLog').textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e2) { /* noop */ }
+      ta.remove();
+    }
+    toast('ログをコピーしました');
+  }
+
   function closeFlash() {
     if (!W.canClose) { toast('書き込み中は閉じられません。終わるまでお待ちください (USB を抜かないでください)'); return; }
     if (job) job.cancel();
     job = null;
     flashBusy = false;
     $('#flashModal').hidden = true;
+    // 書き込みをやめた・失敗したあと KBProbe に戻っていれば、つなぎ直す
+    if (!device && window.Devices.supported) {
+      setTimeout(() => {
+        if (device || flashBusy) return;
+        navigator.serial.getPorts().then((ports) => {
+          ports = ports.filter(autoConnectable);
+          if (ports.length === 1 && !device && !flashBusy) connectSerial(ports[0]);
+        }).catch(() => {});
+      }, 600);
+    }
   }
 
   const RESET_HELP = '<b>キーボードのリセットボタンを素早く 2 回</b>押してください。' +
@@ -1500,6 +1525,9 @@
     const j = newJob();
     flashBusy = true;
     if (!fw.keepOpen) W.open(fw.purpose === 'probe' ? 'KBProbe を書き込む' : 'ファームウェアを書き込む: ' + fw.name, ['boot', 'write', 'done']);
+    W.t0 = Date.now();
+    W.log('--- KB Matrix Mapper ' + $('#appVersion').textContent + (desktop ? ' (デスクトップ版)' : ' (ブラウザ版)') +
+      ' / 書き込み先: ' + project.meta.target + ' / ' + navigator.userAgent);
     W.log('ファイル: ' + fw.name + ' (' + fw.bytes.length + ' バイト)');
     let det;
     try {
@@ -1543,122 +1571,236 @@
     flashBusy = false;
   }
 
-  /** 接続中の KBProbe を 1200bps のリセットでブートローダーに切り替える */
-  async function touchConnected(j) {
-    if (!device || device.kind !== 'serial') return false;
-    const port = device.port;
-    W.msg('キーボードを書き込みモード (ブートローダー) に切り替えています…');
-    await device.close();
-    check(j);
-    try {
-      await Flash.touch1200(port);
-      W.log('1200bps リセットを送りました');
-      return true;
-    } catch (e) {
-      W.log('1200bps リセットに失敗: ' + e.message);
-      return false;
+  /**
+   * 1200bps のリセットを送るポート: 接続中の KBProbe。
+   * なければ、使用許可のあるポートのうち KBProbe らしいもの (1 つに決まるときだけ)。
+   * (書き込みに失敗して「もう一度」を押したとき、KBProbe に戻ったボードにもう一度リセットを送れるように)
+   */
+  async function findTouchPort() {
+    if (device && device.kind === 'serial') return device.port;
+    let ports = [];
+    try { ports = await navigator.serial.getPorts(); } catch (e) { /* noop */ }
+    const cands = ports.filter((p) => { const i = portIds(p); return !isBootloader(i.vid, i.pid) && (isKnownProbe(p) || isLikelyProbe(p)); });
+    const known = cands.filter(isKnownProbe);
+    const list = known.length ? known : cands;
+    return list.length === 1 ? list[0] : null;
+  }
+
+  const withTimeout = (p, ms) => Promise.race([p, Flash.sleep(ms)]);
+
+  /** KBProbe を 1200bps のリセットで書き込みモード (ブートローダー) に切り替える */
+  async function touchPort(j, port) {
+    const i = portIds(port);
+    if (device && device.kind === 'serial') {
+      W.ev('KBProbe との接続を閉じます');
+      await withTimeout(device.close(), 3000);
     }
+    check(j);
+    await Flash.sleep(100);
+    for (let n = 1; n <= 3; n++) {
+      check(j);
+      try {
+        await Flash.touch1200(port);
+        W.ev('1200bps リセットを送りました (USB ' + (probeKey(i.vid, i.pid) || 'ID なし') + ')');
+        return true;
+      } catch (e) {
+        W.ev('1200bps リセットに失敗 (' + n + ' 回目): ' + e.name + ': ' + e.message);
+        await Flash.sleep(400);
+      }
+    }
+    return false;
   }
 
   let bootPortResult = null;
+  // デスクトップ版のメインプロセスから (ユーザー操作の扱いで) 呼ばれる。選ぶポートはメインプロセスが決める
   window.__kbmmRequestBootPort = async () => {
     try { bootPortResult = await navigator.serial.requestPort(); return true; } catch (e) { bootPortResult = null; return false; }
   };
 
-  async function waitPermittedBootPort(ms, j) {
-    const until = Date.now() + ms;
-    while (Date.now() < until) {
-      check(j);
-      const ports = await navigator.serial.getPorts();
-      const p = ports.find((x) => { const i = portIds(x); return isBootloader(i.vid, i.pid); });
-      if (p) return p;
-      await Flash.sleep(250);
+  /** デスクトップ版: リセットを送り、ブートローダーのポートが現れたら自動で選ぶ */
+  async function desktopBootPort(j) {
+    W.msg('ポートを確認しています…');
+    let before = [];
+    try { before = (await desktop.listPorts()) || []; } catch (e) { W.ev('ポートの一覧を取得できません: ' + e.message); }
+    check(j);
+    W.ev('今あるポート: ' + (before.length ? before.map(Usb.describe).join(', ') : 'なし'));
+    const target = await findTouchPort();
+    const exclude = knownProbes().slice();
+    if (target) {
+      const i = portIds(target);
+      const k = probeKey(i.vid, i.pid);
+      if (k && exclude.indexOf(k) < 0) exclude.push(k);
+    } else {
+      W.ev('リセットを送れる KBProbe がありません (リセットボタンで書き込みモードに入れてもらいます)');
     }
-    return null;
+    const touched = target ? await touchPort(j, target) : false;
+    check(j);
+    const waitMsg = (late) => W.msg(
+      (touched && !late ? 'キーボードを書き込みモード (ブートローダー) に切り替えています…<br><span class="muted">数秒たっても進まない場合は、</span>' : '') +
+      RESET_HELP + '<br>ブートローダーが見つかると、自動で書き込みが始まります。' +
+      (late ? '<br><span class="muted">Windows で初めて書き込むときは、ドライバーの準備に時間がかかって書き込みモード (約 8 秒) に間に合わないことがあります。' +
+        'その場合も、もう一度リセットを素早く 2 回押せば今度は間に合います。</span>' : ''));
+    waitMsg(false);
+    W.actions([{ label: 'キャンセル', onClick: () => { j.cancel(); closeFlash(); } }]);
+    j.hooks.push(() => desktop.cancelBootloaderPort());
+    const late = setTimeout(() => { if (!j.cancelled) waitMsg(true); }, 12000);
+    bootPortResult = null;
+    let r = null;
+    try {
+      r = await desktop.requestBootloaderPort({ exclude: exclude, known: before.map((p) => p.portId), timeoutMs: 120000 });
+    } finally {
+      clearTimeout(late);
+    }
+    check(j);
+    const port = r && r.ok ? bootPortResult : null;
+    bootPortResult = null;
+    if (r && r.port) W.ev('ブートローダーを検出: ' + Usb.describe(r.port));
+    if (!port) {
+      throw new Error('ブートローダーが見つかりませんでした。USB ケーブル (充電専用でないもの) を確認し、リセットを素早く 2 回押してから「もう一度」を押してください。');
+    }
+    return port;
   }
 
-  function browserPickBootPort(j, touched) {
+  /**
+   * ブラウザ版: 「書き込み開始」を押したときに、ポートの一覧 (requestPort) を開くのと同時にリセットを送る。
+   * 一覧は開いたまま更新されるので、現れたブートローダーをすぐに選べる。
+   * (以前は リセット → 3 秒待つ → ボタンを押す → 一覧から選ぶ の順で、Caterina の書き込み待ち
+   *  (起動から約 8 秒) に間に合わないことが多かった)
+   */
+  function browserBootPort(j) {
     return new Promise((resolve, reject) => {
       j.hooks.push(() => reject(new Cancelled()));
-      W.msg((touched ? 'ブートローダーに切り替えました。<b>すぐに</b>' : RESET_HELP + '<br>その後<b>すぐに</b>') +
-        '下の「ブートローダーを選択」を押し、一覧に出るポートを選んでください。' +
-        '<br><span class="muted">ブートローダーは約 8 秒で終わります。間に合わなかったら、リセットを 2 回押し直すと一覧に再び現れます。</span>');
-      W.actions([
-        { label: 'キャンセル', ghost: true, onClick: () => { j.cancel(); closeFlash(); } },
-        {
-          label: 'ブートローダーを選択', primary: true, icon: 'usb', onClick: async () => {
-            try {
-              const p = await navigator.serial.requestPort({ filters: BOOT_VENDORS.map((v) => ({ usbVendorId: v })) });
-              resolve(p);
-            } catch (e) { /* 選ばなかった: もう一度押せる */ }
-          },
-        },
-      ]);
+      let target = null;
+      let retried = false;
+      const cancel = { label: 'キャンセル', ghost: true, onClick: () => { j.cancel(); closeFlash(); } };
+
+      const ready = async (note) => {
+        target = await findTouchPort();
+        if (j.cancelled) return;
+        W.msg((note ? '<div class="msg warn">' + note + '</div>' : '') +
+          (target
+            ? '「書き込み開始」を押すとポートの一覧が開き、キーボードが自動で<b>書き込みモード (ブートローダー)</b> に切り替わります。' +
+              '<br>一覧に現れたポート (Arduino Leonardo、Pro Micro などの名前) を<b>すぐに</b>選んでください。'
+            : '「書き込み開始」を押してポートの一覧を開いてから、' + RESET_HELP + '<br>一覧に現れたポートを<b>すぐに</b>選んでください。') +
+          '<br><span class="muted">書き込みモードは約 8 秒で終わります。間に合わなかったときは、もう一度「書き込み開始」を押します。</span>');
+        const acts = [cancel];
+        if (retried) acts.push({ label: 'すべてのポートから選ぶ', icon: 'usb', onClick: () => start(true) });
+        acts.push({ label: '書き込み開始', primary: true, icon: 'bolt', onClick: () => start(false) });
+        W.actions(acts);
+      };
+
+      const start = async (all) => {
+        // requestPort はクリックの処理の中で、await より前に呼ぶ (ユーザー操作の扱いが切れないように)
+        let picking;
+        try {
+          picking = navigator.serial.requestPort(all ? {} : { filters: BOOT_FILTERS });
+        } catch (e) {
+          picking = Promise.reject(e);
+        }
+        W.ev('ポートの一覧を開きました' + (all ? ' (すべてのポート)' : ' (ブートローダーのみ)'));
+        W.actions([cancel]);
+        // リセットを送るポートは押した時点で探し直す (案内を表示したあとに KBProbe に戻っていることがある)
+        const t = (await findTouchPort()) || target;
+        if (j.cancelled) return;
+        W.msg(t
+          ? '書き込みモードに切り替えています… <b>一覧に現れたポートを選んでください。</b>'
+          : RESET_HELP + '<br><b>一覧に現れたポートを選んでください。</b>');
+        const touching = t ? touchPort(j, t) : Promise.resolve(false);
+        Promise.all([
+          picking.then((p) => p, (e) => { W.ev('ポートが選ばれませんでした (' + e.name + ')'); return null; }),
+          touching,
+        ]).then((res) => {
+          if (j.cancelled) return;
+          const p = res[0];
+          retried = true;
+          if (!p) {
+            ready('ポートが選ばれませんでした。一覧にブートローダーが出なかったときは「すべてのポートから選ぶ」も試せます。');
+            return;
+          }
+          const i = portIds(p);
+          const k = probeKey(i.vid, i.pid);
+          if (!isBootloader(i.vid, i.pid) && (Usb.APP_IDS.indexOf(k) >= 0 || knownProbes().indexOf(k) >= 0)) {
+            W.ev('選ばれたのは KBProbe のポートでした (USB ' + k + ')');
+            ready('選んだのは書き込みモードではないポート (KBProbe, USB ' + k + ') でした。書き込みモードが時間切れで終わった可能性があります。もう一度「書き込み開始」を押してください。');
+            return;
+          }
+          resolve(p);
+        }).catch((e) => {
+          if (!(e instanceof Cancelled)) reject(e);
+        });
+      };
+
+      ready('');
     });
+  }
+
+  /** ブートローダーのポートを開く (現れた直後は開けないことがあるので少し再試行する) */
+  async function openBootPort(port, j) {
+    let last = null;
+    for (let n = 1; n <= 8; n++) {
+      check(j);
+      const io = new Flash.PortIO(port);
+      try {
+        await io.open();
+        if (n > 1) W.ev('ポートを開きました (' + n + ' 回目)');
+        return io;
+      } catch (e) {
+        last = e;
+        W.ev('ポートを開けません (' + n + ' 回目): ' + e.name + ': ' + e.message);
+        try { await port.close(); } catch (e2) { /* 開いていない */ }
+        await Flash.sleep(250);
+      }
+    }
+    throw new Error('ブートローダーのポートを開けませんでした (' + ((last && last.name) || 'Error') + ')。' +
+      '書き込みモードの時間切れか、他のアプリ (Arduino IDE、QMK Toolbox など) がポートを使っている可能性があります。他のアプリを閉じてから「もう一度」を押してください。');
   }
 
   async function flashAvr(fw, det, j) {
     W.step('boot', 'active');
     W.bar(0);
-    const touched = await touchConnected(j);
-    check(j);
-    let port = null;
-    if (desktop) {
-      W.msg((touched ? 'ブートローダーを待っています…<br><span class="muted">しばらく待っても進まない場合は、</span>' : '') + RESET_HELP +
-        '<br>ブートローダーが見つかると、自動で書き込みが始まります。');
-      W.actions([{ label: 'キャンセル', onClick: () => { j.cancel(); closeFlash(); } }]);
-      j.hooks.push(() => desktop.cancelBootloaderPort());
-      bootPortResult = null;
-      const ok = await desktop.requestBootloaderPort(Array.from(BOOTLOADERS), 90000);
-      check(j);
-      port = ok ? bootPortResult : null;
-      bootPortResult = null;
-      if (!port) throw new Error('ブートローダーが見つかりませんでした。USB ケーブルを確認し、リセットを素早く 2 回押してから「もう一度」を押してください。');
-    } else {
-      if (touched) {
-        W.msg('ブートローダーを待っています…');
-        port = await waitPermittedBootPort(3000, j);
-      }
-      if (!port) port = await browserPickBootPort(j, touched);
-    }
+    const port = desktop ? await desktopBootPort(j) : await browserBootPort(j);
     check(j);
     const i = portIds(port);
-    W.log('ブートローダー: USB ' + hexId(i.vid) + ':' + hexId(i.pid));
+    W.ev('ブートローダーのポートを開きます (USB ' + (probeKey(i.vid, i.pid) || 'ID なし') + ')');
     W.step('boot', 'done');
     W.step('write', 'active');
     W.msg('書き込んでいます… <b>USB を抜かないでください。</b>');
     W.actions([]);
     W.closable(false);
-    const io = new Flash.PortIO(port);
+    let io;
     try {
-      await io.open();
+      io = await openBootPort(port, j);
     } catch (e) {
       W.closable(true);
-      throw new Error('ブートローダーのポートを開けませんでした (' + e.name + ')。時間切れの可能性があります。リセットを 2 回押してから「もう一度」を押してください。');
+      throw e;
     }
     let result;
     try {
       result = await Flash.flashCaterina(io, det.image, {
-        log: W.log,
+        log: W.ev,
         onProgress: (phase, d, t) => {
           const pct = phase === 'connect' ? 2 : phase === 'erase' ? 5 : phase === 'write' ? 5 + 65 * d / t : phase === 'verify' ? 70 + 30 * d / t : 100;
           W.bar(pct);
+          if (phase === 'erase' && !d) W.ev('消去します');
+          if (phase === 'write' && d === 1) W.ev('書き込みます (' + t + ' ページ)');
+          if (phase === 'verify' && d === 1) W.ev('確認します');
           if (phase === 'erase') W.msg('消去しています… <b>USB を抜かないでください。</b>');
           if (phase === 'write') W.msg('書き込んでいます… ' + d + ' / ' + t + ' ページ <b>USB を抜かないでください。</b>');
           if (phase === 'verify') W.msg('確認しています… ' + d + ' / ' + t + ' ページ');
         },
       });
     } catch (e) {
-      if (e instanceof Flash.Timeout) {
-        throw new Error('ブートローダーから応答がありません。書き込みモードの時間切れ (約 8 秒) の可能性があります。' +
-          'リセットを素早く 2 回押してから「もう一度」を押してください。');
+      W.ev('失敗: ' + e.message);
+      if (e instanceof Flash.Timeout || /接続が切れました/.test(e.message)) {
+        throw new Error('ブートローダーから応答がありません。書き込みモード (約 8 秒) の時間切れの可能性があります。' +
+          '「もう一度」を押してください (KBProbe に戻っていなければ、リセットを素早く 2 回押します)。');
       }
       throw e;
     } finally {
       await io.close();
       W.closable(true);
     }
-    W.log('完了: ' + result.bytes + ' バイト (' + result.chip + ')');
+    W.ev('完了: ' + result.bytes + ' バイト (' + result.chip + ')');
     flashDone(fw, result.bytes + ' バイトを書き込み、内容を確認しました。');
   }
 
@@ -1668,7 +1810,8 @@
     if (det.info && det.info.family && det.info.familyName !== 'RP2040' && !/RP2040/.test(det.info.familyName)) {
       W.log('UF2 のファミリー: ' + det.info.familyName);
     }
-    const touched = await touchConnected(j);
+    const target = await findTouchPort();
+    const touched = target ? await touchPort(j, target) : false;
     check(j);
     if (desktop) {
       W.msg((touched ? '書き込みモードに切り替えています…<br><span class="muted">しばらく待っても進まない場合は、</span>' : '') + BOOTSEL_HELP +
@@ -1890,6 +2033,7 @@
     } catch (e) { /* noop */ }
     desktop.onSerialPorts(showPortPicker);
     desktop.onQmkLog((t) => W.log(t));
+    if (desktop.onSerialLog) desktop.onSerialLog((t) => W.ev(t));
     $('#portOk').addEventListener('click', () => { if (portChoice) choosePort(portChoice); });
     $('#portCancel').addEventListener('click', () => choosePort(''));
     $('#portClose').addEventListener('click', () => choosePort(''));

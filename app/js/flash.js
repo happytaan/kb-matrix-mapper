@@ -224,9 +224,9 @@
       return Uint8Array.from(this.buf.splice(0, n));
     }
     async close() {
-      try { await this.reader.cancel(); } catch (e) { /* noop */ }
+      try { await Promise.race([this.reader.cancel(), sleep(1000)]); } catch (e) { /* noop */ }
       try { this.reader.releaseLock(); } catch (e) { /* noop */ }
-      try { await this.port.close(); } catch (e) { /* noop */ }
+      try { await Promise.race([this.port.close(), sleep(1500)]); } catch (e) { /* noop */ }
     }
   }
 
@@ -238,7 +238,8 @@
     await port.open({ baudRate: 1200 });
     try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (e) { /* noop */ }
     await sleep(150);
-    try { await port.close(); } catch (e) { /* 既に再起動して消えている */ }
+    // 既に再起動して消えていると失敗する (環境によっては返ってこないので待ちすぎない)
+    try { await Promise.race([port.close(), sleep(1500)]); } catch (e) { /* noop */ }
   }
 
   const api = {
