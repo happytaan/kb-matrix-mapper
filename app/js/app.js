@@ -161,21 +161,59 @@
   }
 
   // ---------------------------------------------------------------- デバイス
-  async function connectSerial(port) {
+  let connectQueue = Promise.resolve();
+
+  /** 接続処理は 1 つずつ行う (USB を挿した直後の自動接続と、手動の接続が重なって同じポートを 2 回開かないように) */
+  function connectSerial(port) {
+    const run = connectQueue.then(() => connectSerialNow(port));
+    connectQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function connectSerialNow(port) {
+    if (!port) {
+      try {
+        port = await navigator.serial.requestPort();
+      } catch (e) {
+        return; // ユーザーがキャンセル (今の接続はそのまま)
+      }
+    }
     if (device) await device.close();
-    try {
-      if (!port) port = await navigator.serial.requestPort();
-    } catch (e) {
-      return; // ユーザーがキャンセル
+    const info = port.getInfo ? port.getInfo() : {};
+    if (isBootloader(info.usbVendorId, info.usbProductId)) {
+      setStatus('選んだのはブートローダー (書き込み待ち) のポートです。数秒で消えるため接続できません。' +
+        'KBProbe を書き込んだあと USB を挿し直し、「KBProbe の候補」と表示されるポートを選んでください。', 'err');
+      log('ブートローダーのポートが選ばれたため接続しませんでした (USB ' + hexId(info.usbVendorId) + ':' + hexId(info.usbProductId) + ')');
+      return;
     }
     const dev = new window.Devices.SerialDevice(port, onDeviceLine, () => onDeviceClosed(dev));
     try {
       await dev.open();
     } catch (e) {
-      setStatus('ポートを開けませんでした: ' + e.message + ' (他のアプリが使用中でないか確認してください)', 'err');
+      setStatus(openErrorMessage(e), 'err');
+      log('ポートを開けませんでした: ' + (e && e.name) + ': ' + (e && e.message));
       return;
     }
     attachDevice(dev);
+  }
+
+  function openErrorMessage(e) {
+    const name = (e && e.name) || 'Error';
+    const isLinux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+    let msg;
+    if (name === 'InvalidStateError') {
+      msg = 'このポートは既に開かれています。「切断」を押してから、もう一度接続してください。';
+    } else if (name === 'NetworkError') {
+      msg = 'ポートを開けませんでした。他のアプリがこのポートを使っている可能性があります。' +
+        'Arduino IDE のシリアルモニタや、別のタブ・ウィンドウで開いているこのアプリ (ブラウザ版とデスクトップ版の同時使用を含む) を閉じ、' +
+        'USB を挿し直してからもう一度接続してください。';
+      if (isLinux) msg += ' Linux では、ユーザーが dialout グループに入っている必要があります (sudo usermod -aG dialout $USER を実行して再ログイン)。';
+    } else if (name === 'SecurityError' || name === 'NotAllowedError') {
+      msg = 'このポートを使う許可がありません。もう一度「接続」からポートを選び直してください。';
+    } else {
+      msg = 'ポートを開けませんでした。USB を挿し直してから、もう一度接続してください。';
+    }
+    return msg + ' [' + name + ': ' + ((e && e.message) || '') + ']';
   }
 
   async function connectDemo() {
