@@ -11,6 +11,7 @@ const path = require('path');
 const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
 const ROOT = path.join(__dirname, '..');
 const UsbIds = require(path.join(ROOT, 'app', 'js', 'usbids.js'));
+const { listSubmodules, isEmptyDir, missingSubmodules, submoduleLogFilter, moduleGitDir } = require('./submodules');
 
 let win = null;
 let pendingPortCallback = null;
@@ -316,17 +317,22 @@ function findQmk() {
 
 function quote(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
 
-function runQmk(q, args, cwd, onData) {
+/**
+ * qmk や git を、QMK CLI と同じ環境で実行する (Windows の QMK MSYS では bash 経由)。
+ * argv[0] は 'qmk' か 'git'。
+ */
+function runCmd(q, argv, cwd, onData) {
   return new Promise((resolve) => {
     let child;
     const env = Object.assign({}, process.env);
     if (process.platform !== 'win32') env.PATH = [env.PATH || ''].concat(extraPath()).join(':');
+    env.GIT_TERMINAL_PROMPT = '0';     // パスワードの入力待ちで止まらないように
     if (q.kind === 'msys') {
       env.MSYSTEM = 'MINGW64';
       env.CHERE_INVOKING = '1';
-      child = spawn(q.bash, ['-lc', ['qmk'].concat(args).map(quote).join(' ')], { cwd: cwd, env: env, windowsHide: true });
+      child = spawn(q.bash, ['-lc', argv.map(quote).join(' ')], { cwd: cwd, env: env, windowsHide: true });
     } else {
-      child = spawn(q.cmd, args, { cwd: cwd, env: env, windowsHide: true });
+      child = spawn(argv[0] === 'qmk' ? q.cmd : argv[0], argv.slice(1), { cwd: cwd, env: env, windowsHide: true });
     }
     let out = '';
     // 色付けの制御文字を取り除いて渡す (途中で切れた制御文字や、途中で切れた日本語の文字は次と合わせる)
@@ -345,10 +351,12 @@ function runQmk(q, args, cwd, onData) {
     };
     child.stdout.on('data', reader());
     child.stderr.on('data', reader());
-    child.on('error', (e) => resolve({ code: -1, out: out + '\n' + e.message }));
+    child.on('error', (e) => resolve({ code: -1, out: out + '\n' + argv[0] + ': ' + e.message }));
     child.on('close', (code) => resolve({ code: code, out: out }));
   });
 }
+
+const runQmk = (q, args, cwd, onData) => runCmd(q, ['qmk'].concat(args), cwd, onData);
 
 function toNativePath(p) {
   p = String(p || '').trim();
@@ -370,25 +378,6 @@ async function findQmkHome(q) {
   return m && m[1] && m[1] !== 'None' ? toNativePath(m[1]) : '';
 }
 
-// ビルドに使わないサブモジュール (テスト用、画面表示用)。無くてもダウンロードし直さない
-const OPTIONAL_SUBMODULES = ['lib/googletest', 'lib/lvgl'];
-
-/**
- * qmk_firmware のサブモジュール (lib/lufa、lib/chibios など。別のリポジトリから取得する部品) のうち、
- * 中身がないもの。git clone で --recursive を付けなかった、取得が途中で止まった、などで起こる。
- * 足りないと "lib/lufa/LUFA/makefile: No such file or directory" でビルドが失敗する。
- */
-function missingSubmodules(home) {
-  let text;
-  try { text = fs.readFileSync(path.join(home, '.gitmodules'), 'utf8'); } catch (e) { return []; }
-  const paths = [];
-  text.replace(/^\s*path\s*=\s*(.+?)\s*$/gm, (m, p) => { paths.push(p.replace(/\\/g, '/')); return m; });
-  return paths.filter((p) => {
-    if (OPTIONAL_SUBMODULES.indexOf(p) >= 0) return false;
-    try { return fs.readdirSync(path.join(home, p)).filter((n) => n !== '.git').length === 0; } catch (e) { return true; }
-  });
-}
-
 async function qmkInfo() {
   const q = findQmk();
   if (!q) return { found: false };
@@ -404,21 +393,17 @@ async function qmkInfo() {
   };
 }
 
-/** git のダウンロードの進み具合 (何度も書き換わる行) は、ログには "done" の行だけ残す */
-function gitProgressFilter() {
-  let rest = '';
-  return (t) => {
-    const parts = (rest + t).split(/\r\n|\r|\n/);
-    rest = parts.pop();
-    return parts.filter((l) => !/\d+%/.test(l) || /done/.test(l)).map((l) => l + '\n').join('');
-  };
-}
-
-/** 足りないサブモジュールを "qmk git-submodule" で取得する (qmk setup と同じ処理) */
+/**
+ * 足りないサブモジュールを取得する。
+ *  1. "qmk git-submodule" (qmk setup と同じ処理)
+ *  2. それでも空なら、部品のファイルを取り出し直す (git submodule update --force)。
+ *     部品の中身だけが消えていると、git は「取得済み」と判断して 1. では何もしないため。
+ *  3. それでも空なら、その部品のダウンロード済みのデータを消して、取り直す。
+ */
 async function fetchSubmodules(q, home, missing) {
   send('qmk:status', 'submodule');
   send('qmk:log', 'QMK の部品が足りません: ' + missing.join(', ') + '\n' +
-    '自動でダウンロードします (初回は数分かかります)。\n$ qmk git-submodule\n');
+    '自動でダウンロードします (初回は数分かかります)。\n');
   if (!exists(path.join(home, '.git'))) {
     return {
       ok: false,
@@ -426,14 +411,54 @@ async function fetchSubmodules(q, home, missing) {
       reasons: ['ターミナルで "qmk setup" を実行して qmk_firmware を取得し直してください (ZIP でダウンロードした qmk_firmware は使えません)。'],
     };
   }
-  const filter = gitProgressFilter();
-  const r = await runQmk(q, ['git-submodule'], home, (t) => { const f = filter(t); if (f) send('qmk:log', f); });
-  const still = missingSubmodules(home);
+  const outs = [];
+  const step = async (argv) => {
+    send('qmk:log', '$ ' + argv.join(' ') + '\n');
+    const filter = submoduleLogFilter();
+    const r = await runCmd(q, argv, home, (t) => { const f = filter(t); if (f) send('qmk:log', f); });
+    const f = filter.flush();
+    if (f) send('qmk:log', f);
+    outs.push(r.out);
+    return r;
+  };
+  const git = (args) => ['git', '-c', 'core.longpaths=true'].concat(args);
+
+  await step(git(['submodule', 'status', '--'].concat(missing)));    // 調査用に状態を残す
+  await step(['qmk', 'git-submodule']);
+  let still = missingSubmodules(home);
+
+  if (still.length) {
+    send('qmk:log', '\n部品のフォルダが空のままです (' + still.join(', ') + ')。部品のファイルを取り出し直します。\n');
+    await step(git(['submodule', 'update', '--init', '--force', '--recursive', '--progress', '--'].concat(still)));
+    still = missingSubmodules(home);
+  }
+
+  if (still.length) {
+    send('qmk:log', '\nまだ空のままです (' + still.join(', ') + ')。この部品のダウンロード済みのデータを消して、取り直します。\n');
+    const names = {};
+    for (const s of listSubmodules(home)) names[s.path] = s.name;
+    for (const p of still) {
+      await step(git(['submodule', 'deinit', '-f', '--', p]));
+      const dir = path.join(home, p);
+      if (isEmptyDir(dir)) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { outs.push('error: ' + p + ' を消せません: ' + e.message); } }
+      const gd = moduleGitDir(home, names[p] || p);
+      if (gd && exists(gd)) {
+        send('qmk:log', '(.git/modules/' + (names[p] || p) + ' を消します)\n');
+        try { fs.rmSync(gd, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { outs.push('error: ' + gd + ' を消せません: ' + e.message); }
+      }
+    }
+    await step(git(['submodule', 'update', '--init', '--recursive', '--progress', '--'].concat(still)));
+    still = missingSubmodules(home);
+  }
+
   if (still.length) {
     return {
       ok: false,
       error: 'QMK の部品 (' + still.join(', ') + ') をダウンロードできませんでした。',
-      reasons: qmkErrors(r.out).concat(['インターネットにつながっているか確認し、ターミナルで qmk_firmware のフォルダに移動して "qmk git-submodule" を実行してから、もう一度ビルドしてください。']),
+      reasons: qmkErrors(outs.join('\n')).concat([
+        'インターネットにつながっているか確認してください。',
+        'ターミナル (Windows は QMK MSYS) で qmk_firmware のフォルダに移動して "git submodule update --init --force --recursive" を実行してから、もう一度ビルドしてください。',
+      ]),
     };
   }
   send('qmk:log', 'QMK の部品をダウンロードしました。\n');
@@ -447,7 +472,7 @@ function qmkErrors(out) {
   const lines = stripAnsi(out).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const picked = [];
   for (const l of lines) {
-    if (!(/^☒/.test(l) || /\*\*\*|error:|\[ERRORS\]|No such file or directory/i.test(l))) continue;
+    if (!(/^☒/.test(l) || /\*\*\*|error:|^fatal:|\[ERRORS\]|No such file or directory/i.test(l))) continue;
     const t = l.replace(/^☒\s*/, '').replace(/\s*\[ERRORS\]\s*$/i, '').trim();
     if (t && picked.indexOf(t) < 0) picked.push(t);
     if (picked.length >= 8) break;

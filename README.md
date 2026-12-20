@@ -193,13 +193,25 @@ STEP 2 の「接続」を押して、KBProbe を書き込んだキーボード�
 
 生成したキーボードは `qmk_firmware/keyboards/kbmm/<キーボード名>/` に置かれます。
 
-qmk_firmware に足りない部品 (`lib/lufa` などのサブモジュール) があるときは、ビルドの前に自動で `qmk git-submodule` を実行してダウンロードします (初回だけ数分かかります)。
+qmk_firmware に足りない部品 (`lib/lufa` などのサブモジュール) があるときは、ビルドの前に自動でダウンロードします (初回だけ数分かかります)。
+まず `qmk git-submodule` を実行し、それでもフォルダが空のままなら (部品の中身だけが消えていると、git は「取得済み」と判断して何もしません)、
+部品のファイルを取り出し直し (`git submodule update --init --force`)、最後の手段としてその部品のダウンロード済みのデータ (`.git/modules/lib/<部品>`) を消して取り直します。
 
 #### ビルドに失敗するとき
 
 * エラー画面に QMK が出したエラーの行が表示されます。「ログをコピー」で全体をコピーできます。
-* `lib/lufa/LUFA/makefile: No such file or directory` のように `lib/...` が見つからないときは、QMK の部品が足りないか古くなっています。
-  ターミナル (Windows は QMK MSYS) で qmk_firmware (Vial なら vial-qmk) のフォルダに移動して `qmk git-submodule` を実行してください。
+* `lib/lufa/LUFA/makefile: No such file or directory` のように `lib/...` が見つからないときや、部品のダウンロードに失敗したときは、
+  ターミナル (Windows は QMK MSYS) で次を実行してから、もう一度ビルドしてください (Vial なら vial-qmk のフォルダで)。
+
+  ```bash
+  cd "$(qmk env QMK_HOME)"
+  ```
+
+  ```bash
+  git submodule update --init --force --recursive
+  ```
+
+  `fatal:` で始まるエラーが出る場合は、インターネットの接続 (会社のネットワークのプロキシなど) を確認してください。
 * qmk_firmware を ZIP でダウンロードした場合は部品を取得できないため、`qmk setup` で取得し直してください。
 
 ### 自分でビルドする

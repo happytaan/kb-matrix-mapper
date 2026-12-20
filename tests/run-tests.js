@@ -315,6 +315,60 @@ test('USB: 書き込み先のブートローダーを選ぶ', () => {
   assert.strictEqual(UsbIds.pickBootPort([P('ch340', 0x1A86, 0x7523)], { known: [] }), null);
 });
 
+const Sub = require(path.join(__dirname, '..', 'electron', 'submodules.js'));
+
+test('QMK の部品: 中身の無いサブモジュールを見つける', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kbmm-sub-'));
+  const put = (f, t) => { fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true }); fs.writeFileSync(path.join(home, f), t); };
+  try {
+    put('.gitmodules', ['lufa', 'chibios', 'chibios-contrib', 'printf', 'googletest'].map((n) =>
+      '[submodule "lib/' + n + '"]\r\n\tpath = lib/' + n + '\r\n\turl = https://example.invalid/' + n + '\r\n').join('') +
+      '[submodule "odd-name"]\n\tpath = lib/odd\n');
+    put('lib/lufa/.git', 'gitdir: ../../.git/modules/lib/lufa\n');                  // 中身だけ消えた
+    // lib/chibios はフォルダごと無い
+    put('lib/chibios-contrib/.git', 'gitdir: x\n');                                // 入れ子の部品だけ残った
+    put('lib/chibios-contrib/ext/mcux-sdk/.git', 'gitdir: y\n');
+    put('lib/chibios-contrib/ext/mcux-sdk/README.md', 'x');
+    put('lib/printf/.git', 'gitdir: z\n');
+    put('lib/printf/src/printf/printf.c', 'x');
+    put('lib/odd/README', 'x');
+    // lib/googletest はビルドに使わないので数えない
+    assert.deepStrictEqual(Sub.listSubmodules(home).slice(-1), [{ name: 'odd-name', path: 'lib/odd' }]);
+    assert.deepStrictEqual(Sub.missingSubmodules(home), ['lib/lufa', 'lib/chibios', 'lib/chibios-contrib']);
+    assert.strictEqual(Sub.isEmptyDir(path.join(home, 'lib/chibios-contrib/ext/mcux-sdk')), false);
+    assert.deepStrictEqual(Sub.missingSubmodules(path.join(home, 'nothing')), []);
+    // .git/modules/<名前> の場所 (外に出る名前は使わない、.git がファイルなら使わない)
+    fs.mkdirSync(path.join(home, '.git'));
+    assert.strictEqual(Sub.moduleGitDir(home, 'lib/lufa'), path.join(home, '.git', 'modules', 'lib', 'lufa'));
+    assert.strictEqual(Sub.moduleGitDir(home, '../../x'), '');
+    assert.strictEqual(Sub.moduleGitDir(home, '.'), '');
+    put('wt/.git', 'gitdir: elsewhere\n');
+    assert.strictEqual(Sub.moduleGitDir(path.join(home, 'wt'), 'lib/lufa'), '');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('QMK の部品: ダウンロード中のログ (進み具合と QMK MSYS のあいさつ文を省く)', () => {
+  const banner = 'Welcome to QMK MSYS!\n  * Documentation:    https://docs.qmk.fm\n  * Support:          https://discord.gg/qmk\n\n' +
+    'If you have not already done so,\n  run qmk setup to get started.\n  run qmk compile -kb <keyboard> -km default to start building.\n' +
+    '  run qmk config user.hide_welcome=True to hide this message.\n';
+  const text = banner + 'Synchronizing submodule url for \'lib/lufa\'\r\n' +
+    'Receiving objects:  10% (1/10)\rReceiving objects:  50% (5/10)\rReceiving objects: 100% (10/10), done.\n' +
+    banner + 'Submodule path \'lib/lufa\': checked out \'549b973\'\r\nfatal: last line without newline';
+  // 好きな位置で区切って渡しても結果は同じ
+  for (const size of [1, 2, 3, 7, 64, text.length]) {
+    const f = Sub.submoduleLogFilter();
+    let out = '';
+    for (let i = 0; i < text.length; i += size) out += f(text.slice(i, i + size));
+    out += f.flush();
+    assert.strictEqual(out, 'Synchronizing submodule url for \'lib/lufa\'\nReceiving objects: 100% (10/10), done.\n' +
+      'Submodule path \'lib/lufa\': checked out \'549b973\'\nfatal: last line without newline\n', 'size ' + size);
+  }
+});
+
 test('ZIP: 作成したファイルを展開できる', () => {
   const fs = require('fs');
   const os = require('os');
