@@ -33,7 +33,58 @@
     const noKc = keys.filter(function (k) { return !k.kc || k.kc === 'KC_NO'; }).length;
     if (noKc) notes.push('キーコード未設定 (KC_NO) のキーが ' + noKc + ' 個あります。VIA / Vial で後から設定できます。');
     if (inf.reversedKeys && inf.reversedKeys.length) notes.push('ダイオードが逆向きの可能性があるキーがあります。');
-    return { keys: keys, problems: problems, notes: notes };
+    return { keys: normalizePositions(keys), problems: problems, notes: notes };
+  }
+
+  /**
+   * 書き出す座標を、いちばん左上が (0, 0) になるようにずらす (キーの並びは変わらない)。
+   * 画面ではキーを左や上にはみ出して置けるが、QMK の keyboard.json は x / y / rx / ry に
+   * 負の値を受け付けず、ファイル全体が読み込まれなくなる (ビルドが失敗する)。
+   * 回転したキーは回転の中心 (rx, ry) も一緒にずらす。回転していないキーの rx / ry は使わないので 0 にする。
+   */
+  function normalizePositions(keys) {
+    if (!keys.length) return keys;
+    let minX = Infinity, minY = Infinity;
+    keys.forEach(function (k) {
+      minX = Math.min(minX, k.x);
+      minY = Math.min(minY, k.y);
+      if (k.r) {
+        minX = Math.min(minX, k.rx || 0);
+        minY = Math.min(minY, k.ry || 0);
+      }
+    });
+    const dx = -minX, dy = -minY;
+    const at = function (v) { return Math.max(0, rnd(v)); };
+    return keys.map(function (k) {
+      const c = Object.assign({}, k, { x: at(k.x + dx), y: at(k.y + dy) });
+      if (k.r) { c.rx = at((k.rx || 0) + dx); c.ry = at((k.ry || 0) + dy); } else { c.rx = 0; c.ry = 0; }
+      return c;
+    });
+  }
+
+  /** keyboard.json が QMK の決まりに合っているか (QMK は合わないファイルを丸ごと無視するため、ビルド前に確かめる) */
+  function checkKeyboardJson(kb) {
+    const problems = [];
+    const layout = kb && kb.layouts && kb.layouts.LAYOUT && kb.layouts.LAYOUT.layout;
+    if (!layout || !layout.length) return ['レイアウトにキーがありません'];
+    const rows = kb.matrix_pins ? (kb.matrix_pins.direct ? 1 : (kb.matrix_pins.rows || []).length) : 0;
+    const cols = kb.matrix_pins ? (kb.matrix_pins.direct ? kb.matrix_pins.direct[0].length : (kb.matrix_pins.cols || []).length) : 0;
+    const seen = {};
+    layout.forEach(function (e, i) {
+      ['x', 'y', 'w', 'h', 'rx', 'ry'].forEach(function (f) {
+        if (e[f] != null && !(typeof e[f] === 'number' && isFinite(e[f]) && e[f] >= 0)) problems.push('キー ' + i + ' の ' + f + ' が不正です (' + e[f] + ')');
+      });
+      if (e.w === 0 || e.h === 0) problems.push('キー ' + i + ' の大きさが 0 です');
+      const m = e.matrix;
+      if (!m || m.length !== 2 || !(m[0] >= 0 && m[0] < rows && m[1] >= 0 && m[1] < cols)) {
+        problems.push('キー ' + i + ' のマトリクス位置が範囲外です (' + JSON.stringify(m) + ')');
+      } else {
+        const key = m.join(',');
+        if (seen[key] != null) problems.push('キー ' + seen[key] + ' と ' + i + ' のマトリクス位置が同じです (' + key + ')');
+        seen[key] = i;
+      }
+    });
+    return problems;
   }
 
   function matrixLabel(inf) { return function (k) { return inf.pos[k.id].join(','); }; }
@@ -200,6 +251,7 @@
     TARGETS: TARGETS, hex4: hex4, folderName: folderName, prepare: prepare,
     viaJson: viaJson, vialJson: vialJson, keyboardJson: keyboardJson, keymapC: keymapC,
     vialConfigH: vialConfigH, qmkFiles: qmkFiles, kleJson: kleJson,
+    normalizePositions: normalizePositions, checkKeyboardJson: checkKeyboardJson,
   };
   root.Exporters = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

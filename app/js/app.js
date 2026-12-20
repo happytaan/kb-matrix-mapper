@@ -1301,6 +1301,11 @@
     const prep = Ex.prepare(project, inference);
     if (prep.problems.length) { alert('書き出せません:\n\n' + prep.problems.join('\n')); return null; }
     try { Ex.hex4(project.meta.vid); Ex.hex4(project.meta.pid); } catch (e) { alert(e.message); return null; }
+    const bad = Ex.checkKeyboardJson(Ex.keyboardJson(project, inference, prep));
+    if (bad.length) {
+      alert('書き出せません (QMK の keyboard.json の決まりに合いません):\n\n' + bad.slice(0, 10).join('\n'));
+      return null;
+    }
     return prep;
   }
 
@@ -1967,7 +1972,9 @@
     W.closable(true);
     if (j.cancelled) return;
     if (!r.ok) {
-      W.fail(esc(r.error) + '<br><span class="muted">「詳しいログ」にビルドの出力があります。</span>');
+      const reasons = (r.reasons || []).length
+        ? '<ul class="reasons">' + r.reasons.map((t) => '<li>' + esc(t) + '</li>').join('') + '</ul>' : '';
+      W.fail(esc(r.error) + reasons + '<br><span class="muted">「詳しいログ」にビルドの出力があります。</span>');
       $('#flashLog').parentElement.open = true;
       flashBusy = false;
       return;

@@ -3,6 +3,7 @@
 
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -328,9 +329,22 @@ function runQmk(q, args, cwd, onData) {
       child = spawn(q.cmd, args, { cwd: cwd, env: env, windowsHide: true });
     }
     let out = '';
-    const onChunk = (b) => { const t = b.toString(); out += t; if (onData) onData(t); };
-    child.stdout.on('data', onChunk);
-    child.stderr.on('data', onChunk);
+    // 色付けの制御文字を取り除いて渡す (途中で切れた制御文字や、途中で切れた日本語の文字は次と合わせる)
+    const reader = () => {
+      const dec = new StringDecoder('utf8');
+      let carry = '';
+      return (b) => {
+        let t = carry + dec.write(b);
+        const m = /\x1b(\[[0-9;]*)?$/.exec(t);
+        carry = m ? m[0] : '';
+        if (m) t = t.slice(0, m.index);
+        t = stripAnsi(t);
+        out += t;
+        if (onData && t) onData(t);
+      };
+    };
+    child.stdout.on('data', reader());
+    child.stderr.on('data', reader());
     child.on('error', (e) => resolve({ code: -1, out: out + '\n' + e.message }));
     child.on('close', (code) => resolve({ code: code, out: out }));
   });
@@ -372,6 +386,19 @@ async function qmkInfo() {
 
 ipcMain.handle('qmk:info', () => qmkInfo());
 
+/** ビルドの出力からエラーの行を取り出す (画面に理由として出す) */
+function qmkErrors(out) {
+  const lines = stripAnsi(out).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const picked = [];
+  for (const l of lines) {
+    if (!(/^☒/.test(l) || /\*\*\*|error:|\[ERRORS\]/i.test(l))) continue;
+    const t = l.replace(/^☒\s*/, '').replace(/\s*\[ERRORS\]\s*$/i, '').trim();
+    if (t && picked.indexOf(t) < 0) picked.push(t);
+    if (picked.length >= 8) break;
+  }
+  return picked;
+}
+
 ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
   if (!/^[a-z0-9_]+$/.test(kb)) return { ok: false, error: 'キーボード名が不正です' };
   if (!/^[a-z0-9_]+$/.test(keymap)) return { ok: false, error: 'キーマップ名が不正です' };
@@ -396,7 +423,9 @@ ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
   const jobs = String(Math.max(1, Math.min(8, os.cpus().length)));
   const r = await runQmk(q, ['compile', '-kb', 'kbmm/' + kb, '-km', keymap, '-j', jobs], info.qmkHome, (t) => send('qmk:log', t));
   const out = outputs.find(exists);
-  if (r.code !== 0 || !out) return { ok: false, error: 'ビルドに失敗しました (ログを確認してください)', log: r.out };
+  if (r.code !== 0 || !out) {
+    return { ok: false, error: 'QMK のビルドに失敗しました。', reasons: qmkErrors(r.out), log: r.out };
+  }
   return { ok: true, name: path.basename(out), path: out, data: new Uint8Array(fs.readFileSync(out)) };
 });
 

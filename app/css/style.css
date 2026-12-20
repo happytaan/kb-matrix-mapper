@@ -420,6 +420,7 @@ input[type=checkbox] { width: auto; accent-color: var(--amber2); }
 .msg { padding: 9px 11px; border-radius: 9px; margin: 8px 0; font-size: 12px; line-height: 1.6; border: 1px solid; }
 .msg.warn { background: rgba(251, 191, 36, .07); border-color: rgba(251, 191, 36, .35); color: #fde68a; }
 .msg.err { background: rgba(248, 113, 113, .08); border-color: rgba(248, 113, 113, .4); color: #fecaca; }
+.msg .reasons { margin: 6px 0 0; padding-left: 18px; font-family: var(--mono); font-size: 11px; line-height: 1.5; word-break: break-word; }
 .msg.ok { background: rgba(52, 211, 153, .08); border-color: rgba(52, 211, 153, .35); color: #a7f3d0; }
 .msg.info { background: rgba(96, 165, 250, .07); border-color: rgba(96, 165, 250, .3); color: #bfdbfe; }
 

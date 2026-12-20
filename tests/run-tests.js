@@ -221,6 +221,57 @@ test('書き出し: VIA / Vial / keyboard.json', () => {
   assert.ok(files.every((f) => f.name.startsWith('test_board/')));
 });
 
+test('書き出し: 左や上にはみ出したキーは (0, 0) 基準にずらす (QMK は負の座標を受け付けない)', () => {
+  const keys = grid();
+  keys[0].x = -0.25; keys[0].w = 1.25;          // 左上のキーを左にずらした
+  keys[5].y = 0.75;
+  const p = project(keys);
+  const inf = Matrix.infer(keys);
+  const prep = Ex.prepare(p, inf);
+  const kb = Ex.keyboardJson(p, inf, prep);
+  const l = kb.layouts.LAYOUT.layout;
+  assert.ok(l.every((e) => e.x >= 0 && e.y >= 0), JSON.stringify(l));
+  assert.deepStrictEqual(Ex.checkKeyboardJson(kb), []);
+  // 並び (キー同士の距離) は変わらない
+  const orig = new Map(keys.map((k) => [k.id, k]));
+  prep.keys.forEach((k) => {
+    assert.strictEqual(Math.round((k.x - orig.get(k.id).x) * 1e4) / 1e4, 0.25);
+    assert.strictEqual(k.y - orig.get(k.id).y, 0);
+  });
+  // 元のプロジェクトは書き換えない
+  assert.strictEqual(keys[0].x, -0.25);
+  // VIA の JSON も同じ座標で書き出す (左上のキーが左端)
+  const via = Ex.viaJson(p, inf, prep);
+  assert.deepStrictEqual(via.layouts.keymap[0].slice(0, 2), [{ w: 1.25 }, '0,0']);
+});
+
+test('書き出し: 回転したキーは回転の中心も一緒にずらす', () => {
+  const keys = grid();
+  keys.forEach((k) => { k.x += 2; k.y += 1; });
+  Object.assign(keys[11], { x: -1, y: 3.5, r: 15, rx: -0.5, ry: 3 });
+  const p = project(keys);
+  const inf = Matrix.infer(keys);
+  const prep = Ex.prepare(p, inf);
+  const kb = Ex.keyboardJson(p, inf, prep);
+  assert.deepStrictEqual(Ex.checkKeyboardJson(kb), []);
+  const rot = kb.layouts.LAYOUT.layout.find((e) => e.r);
+  assert.deepStrictEqual({ x: rot.x, y: rot.y, rx: rot.rx, ry: rot.ry, r: rot.r }, { x: 0, y: 2.5, rx: 0.5, ry: 2, r: 15 });
+  const rest = kb.layouts.LAYOUT.layout.filter((e) => !e.r);
+  assert.strictEqual(Math.min(...rest.map((e) => e.y)), 0);
+  assert.strictEqual(Math.min(...rest.map((e) => e.x)), 3);
+});
+
+test('書き出し: keyboard.json の検査', () => {
+  const base = { matrix_pins: { rows: ['B1', 'B2'], cols: ['D1', 'D2'] } };
+  const kb = (layout) => Object.assign({ layouts: { LAYOUT: { layout: layout } } }, base);
+  assert.deepStrictEqual(Ex.checkKeyboardJson(kb([{ matrix: [0, 0], x: 0, y: 0 }, { matrix: [1, 1], x: 1, y: 0, r: -10, rx: 1, ry: 0 }])), []);
+  assert.ok(/x が不正/.test(Ex.checkKeyboardJson(kb([{ matrix: [0, 0], x: -0.25, y: 0 }])).join()));
+  assert.ok(/rx が不正/.test(Ex.checkKeyboardJson(kb([{ matrix: [0, 0], x: 0, y: 0, r: 5, rx: -1, ry: 0 }])).join()));
+  assert.ok(/範囲外/.test(Ex.checkKeyboardJson(kb([{ matrix: [2, 0], x: 0, y: 0 }])).join()));
+  assert.ok(/同じ/.test(Ex.checkKeyboardJson(kb([{ matrix: [0, 0], x: 0, y: 0 }, { matrix: [0, 0], x: 1, y: 0 }])).join()));
+  assert.ok(Ex.checkKeyboardJson(kb([])).length);
+});
+
 test('書き出し: 不正な VID はエラー', () => {
   assert.throws(() => Ex.hex4('0x1FFFF'));
   assert.throws(() => Ex.hex4('xyz'));
