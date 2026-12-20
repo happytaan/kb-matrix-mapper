@@ -1,7 +1,7 @@
 {
   "name": "kb-matrix-mapper",
   "productName": "KB Matrix Mapper",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "自作キーボードの配線をスイッチを押して調べ、VIA / Vial の JSON と QMK のキーボード定義を作るアプリ",
   "main": "electron/main.js",
   "desktopName": "kb-matrix-mapper.desktop",

@@ -370,6 +370,25 @@ async function findQmkHome(q) {
   return m && m[1] && m[1] !== 'None' ? toNativePath(m[1]) : '';
 }
 
+// ビルドに使わないサブモジュール (テスト用、画面表示用)。無くてもダウンロードし直さない
+const OPTIONAL_SUBMODULES = ['lib/googletest', 'lib/lvgl'];
+
+/**
+ * qmk_firmware のサブモジュール (lib/lufa、lib/chibios など。別のリポジトリから取得する部品) のうち、
+ * 中身がないもの。git clone で --recursive を付けなかった、取得が途中で止まった、などで起こる。
+ * 足りないと "lib/lufa/LUFA/makefile: No such file or directory" でビルドが失敗する。
+ */
+function missingSubmodules(home) {
+  let text;
+  try { text = fs.readFileSync(path.join(home, '.gitmodules'), 'utf8'); } catch (e) { return []; }
+  const paths = [];
+  text.replace(/^\s*path\s*=\s*(.+?)\s*$/gm, (m, p) => { paths.push(p.replace(/\\/g, '/')); return m; });
+  return paths.filter((p) => {
+    if (OPTIONAL_SUBMODULES.indexOf(p) >= 0) return false;
+    try { return fs.readdirSync(path.join(home, p)).filter((n) => n !== '.git').length === 0; } catch (e) { return true; }
+  });
+}
+
 async function qmkInfo() {
   const q = findQmk();
   if (!q) return { found: false };
@@ -380,8 +399,45 @@ async function qmkInfo() {
     label: q.label,
     qmkHome: ok ? home : '',
     vial: ok && exists(path.join(home, 'quantum', 'vial.c')),
+    missing: ok ? missingSubmodules(home) : [],
     error: ok ? '' : 'qmk_firmware の場所が設定されていません。ターミナルで "qmk setup" を実行してください。',
   };
+}
+
+/** git のダウンロードの進み具合 (何度も書き換わる行) は、ログには "done" の行だけ残す */
+function gitProgressFilter() {
+  let rest = '';
+  return (t) => {
+    const parts = (rest + t).split(/\r\n|\r|\n/);
+    rest = parts.pop();
+    return parts.filter((l) => !/\d+%/.test(l) || /done/.test(l)).map((l) => l + '\n').join('');
+  };
+}
+
+/** 足りないサブモジュールを "qmk git-submodule" で取得する (qmk setup と同じ処理) */
+async function fetchSubmodules(q, home, missing) {
+  send('qmk:status', 'submodule');
+  send('qmk:log', 'QMK の部品が足りません: ' + missing.join(', ') + '\n' +
+    '自動でダウンロードします (初回は数分かかります)。\n$ qmk git-submodule\n');
+  if (!exists(path.join(home, '.git'))) {
+    return {
+      ok: false,
+      error: 'QMK の部品 (' + missing.join(', ') + ') が足りません。qmk_firmware が git で取得されていないため、自動でダウンロードできません。',
+      reasons: ['ターミナルで "qmk setup" を実行して qmk_firmware を取得し直してください (ZIP でダウンロードした qmk_firmware は使えません)。'],
+    };
+  }
+  const filter = gitProgressFilter();
+  const r = await runQmk(q, ['git-submodule'], home, (t) => { const f = filter(t); if (f) send('qmk:log', f); });
+  const still = missingSubmodules(home);
+  if (still.length) {
+    return {
+      ok: false,
+      error: 'QMK の部品 (' + still.join(', ') + ') をダウンロードできませんでした。',
+      reasons: qmkErrors(r.out).concat(['インターネットにつながっているか確認し、ターミナルで qmk_firmware のフォルダに移動して "qmk git-submodule" を実行してから、もう一度ビルドしてください。']),
+    };
+  }
+  send('qmk:log', 'QMK の部品をダウンロードしました。\n');
+  return { ok: true };
 }
 
 ipcMain.handle('qmk:info', () => qmkInfo());
@@ -391,7 +447,7 @@ function qmkErrors(out) {
   const lines = stripAnsi(out).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const picked = [];
   for (const l of lines) {
-    if (!(/^☒/.test(l) || /\*\*\*|error:|\[ERRORS\]/i.test(l))) continue;
+    if (!(/^☒/.test(l) || /\*\*\*|error:|\[ERRORS\]|No such file or directory/i.test(l))) continue;
     const t = l.replace(/^☒\s*/, '').replace(/\s*\[ERRORS\]\s*$/i, '').trim();
     if (t && picked.indexOf(t) < 0) picked.push(t);
     if (picked.length >= 8) break;
@@ -406,6 +462,11 @@ ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
   if (!info.found) return { ok: false, error: 'QMK CLI が見つかりません' };
   if (!info.qmkHome) return { ok: false, error: info.error };
   const q = findQmk();
+  if (info.missing && info.missing.length) {
+    const f = await fetchSubmodules(q, info.qmkHome, info.missing);
+    if (!f.ok) return f;
+  }
+  send('qmk:status', 'compile');
   const base = path.join(info.qmkHome, 'keyboards', 'kbmm');
   const kbDir = path.join(base, kb);
   fs.rmSync(kbDir, { recursive: true, force: true });
@@ -424,7 +485,11 @@ ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
   const r = await runQmk(q, ['compile', '-kb', 'kbmm/' + kb, '-km', keymap, '-j', jobs], info.qmkHome, (t) => send('qmk:log', t));
   const out = outputs.find(exists);
   if (r.code !== 0 || !out) {
-    return { ok: false, error: 'QMK のビルドに失敗しました。', reasons: qmkErrors(r.out), log: r.out };
+    const reasons = qmkErrors(r.out);
+    if (/lib\/[\w.-]+\/\S*: No such file or directory/.test(stripAnsi(r.out))) {
+      reasons.push('QMK の部品 (サブモジュール) が足りないか古い可能性があります。ターミナルで qmk_firmware のフォルダに移動して "qmk git-submodule" を実行してから、もう一度ビルドしてください。');
+    }
+    return { ok: false, error: 'QMK のビルドに失敗しました。', reasons: reasons, log: r.out };
   }
   return { ok: true, name: path.basename(out), path: out, data: new Uint8Array(fs.readFileSync(out)) };
 });

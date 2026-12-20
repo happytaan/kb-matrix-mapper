@@ -1909,6 +1909,7 @@
 
   // ---------------------------------------------------------------- QMK でビルド (デスクトップ版)
   let qmk = null;              // qmkInfo() の結果
+  let qmkStageMsg = null;      // ビルド中の段階の表示 (QMK の部品のダウンロード中など)
   let qmkKeymap = ls.get('kbmm.keymap', 'via');
 
   async function renderQmkBox(force) {
@@ -1930,7 +1931,7 @@
         '<li>macOS: <code>brew install qmk/qmk/qmk</code></li>' +
         '<li>Linux: <code>python3 -m pip install --user qmk</code></li>' +
         '<li>そのあと <code>qmk setup</code> を実行</li>' +
-        '<li>Vial を使う場合: <a href="https://get.vial.today/docs/porting-to-via.html" target="_blank" rel="noopener">vial-qmk</a> を clone して <code>qmk config user.qmk_home=&lt;vial-qmk の場所&gt;</code></li></ul>' +
+        '<li>Vial を使う場合: <a href="https://get.vial.today/docs/porting-to-via.html" target="_blank" rel="noopener">vial-qmk</a> を clone して <code>qmk config user.qmk_home=&lt;vial-qmk の場所&gt;</code> (足りない部品はビルド時に自動でダウンロードします)</li></ul>' +
         '<button class="btn small" id="btnQmkRecheck">' + icon('refresh') + 'もう一度確認</button>';
       $('#btnQmkRecheck').addEventListener('click', () => renderQmkBox(true));
       return;
@@ -1940,6 +1941,8 @@
     el.innerHTML = '<b>QMK CLI</b> でビルドして、そのまま書き込みます。' +
       '<div class="seg">' + seg('via', 'VIA', true) + seg('vial', 'Vial', qmk.vial) + seg('default', '標準', true) + '</div>' +
       (qmk.vial ? '' : '<div class="hint" style="margin:0 0 6px">Vial でビルドするには、qmk_home を vial-qmk にします。</div>') +
+      ((qmk.missing || []).length ? '<div class="msg warn">qmk_firmware に足りない部品があります (' + esc(qmk.missing.join(', ')) + ')。' +
+        'ビルドするときに自動でダウンロードします (初回だけ、数分かかります)。</div>' : '') +
       '<div class="path">qmk_home: ' + esc(qmk.qmkHome) + '</div>' +
       '<button class="btn primary wide" id="btnBuildFlash" style="margin-top:10px">' + icon('bolt') + 'ビルドして書き込む</button>';
     el.querySelectorAll('[data-km]').forEach((b) => b.addEventListener('click', () => {
@@ -1960,7 +1963,15 @@
     flashBusy = true;
     W.open('QMK ファームウェアをビルドして書き込む', ['build', 'boot', 'write', 'done']);
     W.step('build', 'active');
-    W.msg('QMK でビルドしています (kbmm/' + esc(kb) + ', ' + esc(keymap) + ')…<br><span class="muted">初めてのビルドは数分かかることがあります。</span>');
+    const buildMsg = 'QMK でビルドしています (kbmm/' + esc(kb) + ', ' + esc(keymap) + ')…<br><span class="muted">初めてのビルドは数分かかることがあります。</span>';
+    W.msg(buildMsg);
+    qmkStageMsg = (stage) => {
+      if (stage === 'submodule') {
+        W.msg('QMK の部品 (lib/lufa など) をダウンロードしています…<br><span class="muted">qmk_firmware に足りない部品があったため、自動で取得しています (初回だけ、数分かかります)。進み具合は「詳しいログ」で見られます。</span>');
+      } else if (stage === 'compile') {
+        W.msg(buildMsg);
+      }
+    };
     W.bar(3);
     W.closable(false);
     let r;
@@ -1969,6 +1980,7 @@
     } catch (e) {
       r = { ok: false, error: e.message };
     }
+    qmkStageMsg = null;
     W.closable(true);
     if (j.cancelled) return;
     if (!r.ok) {
@@ -2041,6 +2053,7 @@
     desktop.onSerialPorts(showPortPicker);
     desktop.onQmkLog((t) => W.log(t));
     if (desktop.onSerialLog) desktop.onSerialLog((t) => W.ev(t));
+    if (desktop.onQmkStatus) desktop.onQmkStatus((stage) => { if (qmkStageMsg) qmkStageMsg(stage); });
     $('#portOk').addEventListener('click', () => { if (portChoice) choosePort(portChoice); });
     $('#portCancel').addEventListener('click', () => choosePort(''));
     $('#portClose').addEventListener('click', () => choosePort(''));

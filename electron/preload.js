@@ -42,4 +42,8 @@ contextBridge.exposeInMainWorld('kbmmDesktop', {
   onQmkLog(cb) {
     ipcRenderer.on('qmk:log', (event, text) => cb(text));
   },
+  /** ビルドの段階 ('submodule' = QMK の部品をダウンロード中, 'compile' = ビルド中) */
+  onQmkStatus(cb) {
+    ipcRenderer.on('qmk:status', (event, stage) => cb(stage));
+  },
 });
