@@ -286,6 +286,57 @@ test('キーコード: 刻印からの推測', () => {
   assert.strictEqual(Keycodes.guessFromLegend('<\n,', 1), 'KC_COMM');
 });
 
+test('キーコード: 古い名前を今の QMK の名前に直す', () => {
+  assert.strictEqual(Keycodes.normalize('KC_BTN1'), 'MS_BTN1');
+  assert.strictEqual(Keycodes.normalize('KC_MS_U'), 'MS_UP');
+  assert.strictEqual(Keycodes.normalize('KC_WH_D'), 'MS_WHLD');
+  assert.strictEqual(Keycodes.normalize('RESET'), 'QK_BOOT');
+  assert.strictEqual(Keycodes.normalize('LT(1, KC_BTN2)'), 'LT(1, MS_BTN2)');
+  assert.strictEqual(Keycodes.normalize(' KC_A '), 'KC_A');
+  assert.strictEqual(Keycodes.normalize(''), 'KC_NO');
+  assert.strictEqual(Keycodes.normalize('KC_BTN10'), 'KC_BTN10'); // 名前の一部は変えない
+  assert.strictEqual(Keycodes.display('KC_BTN1'), Keycodes.display('MS_BTN1'));
+  assert.strictEqual(Keycodes.display('MO(2)'), 'MO2');
+  assert.strictEqual(Keycodes.display('LCTL(KC_C)'), 'Ctrl+C');
+  assert.strictEqual(Keycodes.display('LT(1, KC_SPC)'), Keycodes.display('KC_SPC') + '/L1');
+});
+
+test('キーコード: 種類別の一覧と検索', () => {
+  const ids = Keycodes.CATEGORIES.map((c) => c.id);
+  assert.strictEqual(new Set(ids).size, ids.length);
+  ['basic', 'mod', 'media', 'mouse', 'layer', 'jis'].forEach((id) => assert.ok(ids.includes(id), id));
+  const all = [];
+  Keycodes.CATEGORIES.forEach((c) => {
+    assert.ok(c.name && c.keys.length > 0, c.id);
+    c.keys.forEach((e) => { assert.strictEqual(Keycodes.normalize(e[0]), e[0], e[0] + ' は今の名前'); all.push(e[0]); });
+  });
+  // 2 つの種類に入れているのは、わざと置いたもの (JIS の半角/全角、レイヤーの「透過」) だけ
+  const twice = all.filter((kc, i) => all.indexOf(kc) !== i).sort();
+  assert.deepStrictEqual(twice, ['KC_GRV', 'KC_TRNS']);
+  assert.ok(Keycodes.CATEGORIES.find((c) => c.id === 'mouse').keys.some((e) => e[0] === 'MS_BTN1'));
+  assert.ok(Keycodes.search('音量').some((e) => e[0] === 'KC_VOLU'));
+  assert.ok(Keycodes.search('enter').some((e) => e[0] === 'KC_ENT'));
+  assert.ok(Keycodes.search('f5').some((e) => e[0] === 'KC_F5'));
+  assert.ok(Keycodes.describe('KC_VOLU'));
+});
+
+test('書き出し: 古いマウスキー名は今の名前で書き、AVR でも mousekey を有効にする', () => {
+  const keys = grid();
+  keys[0].kc = 'KC_BTN1';
+  keys[1].kc = 'KC_MS_U';
+  const p = project(keys);
+  p.meta.target = 'promicro';
+  const inf = Matrix.infer(keys);
+  const prep = Ex.prepare(p, inf);
+  const km = Ex.keymapC(prep);
+  assert.ok(km.includes('MS_BTN1, MS_UP,'), km);
+  assert.ok(!/KC_BTN1|KC_MS_U/.test(km));
+  assert.strictEqual(Ex.keyboardJson(p, inf, prep).features.mousekey, true);
+  keys[0].kc = 'KC_A'; keys[1].kc = 'KC_A';
+  const prep2 = Ex.prepare(p, inf);
+  assert.strictEqual(Ex.keyboardJson(p, inf, prep2).features.mousekey, false, 'AVR は容量が小さいので使わないなら無効');
+});
+
 test('USB: Electron の 10 進の VID/PID でブートローダーを見分ける', () => {
   assert.strictEqual(UsbIds.key('9025', '54'), '2341:0036');
   assert.strictEqual(UsbIds.key(0x1B4F, 0x9205), '1B4F:9205');
@@ -346,6 +397,34 @@ test('QMK の部品: 中身の無いサブモジュールを見つける', () =>
     assert.strictEqual(Sub.moduleGitDir(home, '.'), '');
     put('wt/.git', 'gitdir: elsewhere\n');
     assert.strictEqual(Sub.moduleGitDir(path.join(home, 'wt'), 'lib/lufa'), '');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('QMK の部品: マイコンの種類ごとに必要なものだけ数える', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kbmm-sub-'));
+  const put = (f, t) => { fs.mkdirSync(path.dirname(path.join(home, f)), { recursive: true }); fs.writeFileSync(path.join(home, f), t); };
+  try {
+    put('.gitmodules', ['lufa', 'chibios', 'chibios-contrib', 'pico-sdk', 'printf', 'googletest', 'lvgl'].map((n) =>
+      '[submodule "lib/' + n + '"]\n\tpath = lib/' + n + '\n').join(''));
+    assert.deepStrictEqual(Sub.requiredSubmodules(home, 'avr'), ['lib/lufa', 'lib/printf']);
+    assert.deepStrictEqual(Sub.requiredSubmodules(home, 'arm'), ['lib/chibios', 'lib/chibios-contrib', 'lib/pico-sdk', 'lib/lufa', 'lib/printf']);
+    put('lib/lufa/LUFA/makefile', 'x');
+    assert.deepStrictEqual(Sub.missingSubmodules(home, Sub.requiredSubmodules(home, 'avr')), ['lib/printf']);
+    assert.deepStrictEqual(Sub.missingSubmodules(home), ['lib/chibios', 'lib/chibios-contrib', 'lib/pico-sdk', 'lib/printf']);
+    // QMK / vial-qmk / 履歴を省いた clone の見分け
+    assert.strictEqual(Sub.isQmkTree(home), false);
+    put('keyboards/README.md', 'x'); put('quantum/quantum.c', 'x');
+    assert.strictEqual(Sub.isQmkTree(home), true);
+    assert.strictEqual(Sub.isVialQmk(home), false);
+    put('quantum/vial.c', 'x');
+    assert.strictEqual(Sub.isVialQmk(home), true);
+    assert.strictEqual(Sub.isShallow(home), false);
+    put('.git/shallow', 'abc\n');
+    assert.strictEqual(Sub.isShallow(home), true);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

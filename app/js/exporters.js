@@ -2,6 +2,8 @@
 (function (root) {
   'use strict';
   const KLE = root.KLE || (typeof require !== 'undefined' ? require('./kle.js') : null);
+  const KC = root.Keycodes || (typeof require !== 'undefined' ? require('./keycodes.js') : null);
+  const kcName = function (kc) { return KC ? KC.normalize(kc) : (String(kc || '').trim() || 'KC_NO'); };
 
   const TARGETS = {
     promicro: { label: 'Pro Micro (ATmega32U4 / Caterina)', processor: 'atmega32u4', bootloader: 'caterina', avr: true },
@@ -117,6 +119,10 @@
     return p ? p.qmk : 'NO_PIN';
   }
 
+  function usesMouse(keys) {
+    return keys.some(function (k) { return /\bMS_/.test(kcName(k.kc)); });
+  }
+
   function keyboardJson(project, inf, prep) {
     const m = project.meta;
     const t = TARGETS[m.target] || TARGETS.promicro;
@@ -127,7 +133,8 @@
       processor: t.processor,
       bootloader: t.bootloader,
       usb: { vid: hex4(m.vid), pid: hex4(m.pid), device_version: '1.0.0' },
-      features: { bootmagic: true, extrakey: true, mousekey: !t.avr, nkro: true },
+      // マウスキーは容量を使うので、ATmega32U4 ではマウスのキーコードを使うときだけ有効にする
+      features: { bootmagic: true, extrakey: true, mousekey: !t.avr || usesMouse(prep.keys), nkro: true },
     };
     if (t.avr) out.build = { lto: true };
     if (inf.mode === 'direct') {
@@ -171,7 +178,7 @@
   }
 
   function keymapC(prep) {
-    const args = layoutArgs(prep.keys, function (k) { return (k.kc || 'KC_NO').trim() || 'KC_NO'; });
+    const args = layoutArgs(prep.keys, function (k) { return kcName(k.kc); });
     return '// Copyright ' + new Date().getFullYear() + '\n// SPDX-License-Identifier: GPL-2.0-or-later\n\n' +
       '#include QMK_KEYBOARD_H\n\n' +
       'const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {\n' +

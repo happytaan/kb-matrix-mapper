@@ -3,8 +3,8 @@
   'use strict';
 
   const U = 54;                 // 1u のピクセル数 (ズーム 100%)
-  const PAD = 0.5;              // 盤面の余白 (u)
-  const PAD_TOP = 1.3;          // 上の余白 (u): 案内バナーとキーが重ならないように
+  // 配列の表示: キーボード全体が画面の中央に収まるように自動で拡大・縮小する
+  const VIEW = { top: 70, bottom: 84, side: 32, min: 0.3, max: 1.6 };   // 上下は案内バナーとツールバーの分を空ける
   const STORAGE_KEY = 'kbmm.project.v1';
   const WIDTHS = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.75, 3, 6.25, 7];
   const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
@@ -26,14 +26,15 @@
   const pressed = new Map();    // "p:q" → 押下中の方向数
   let undoStack = [], redoStack = [];
   let learnMode = false;
-  let zoom = 1;
+  let userZoom = 1;              // 1 = 画面に合わせる (拡大・縮小ボタンでこの倍率を掛ける)
+  let lastView = null;           // 最後に描いたときの表示範囲 (ドラッグ中はこれを使って画面を動かさない)
   let device = null;
   let pendingHello = null;
   let helloTimer = null;
   let drag = null;
   let step = ls.get('kbmm.step', 0) || (project.keys.length ? 4 : 1);
   let maxStep = Math.max(ls.get('kbmm.maxStep', 1), step);
-  let tab = 'matrix';
+  let tab = 'km';               // 右のパネル: 'km' = キー・マトリクス, 'pl' = ピン・ログ
   let highlight = null;         // マトリクス表示で行 / 列にマウスを乗せたとき {kind, index}
   let flashBusy = false;
   let expectProbeUntil = 0;     // KBProbe を書き込んだ直後: 現れたボードに自動接続する
@@ -139,6 +140,8 @@
   function selectedKeys() { return project.keys.filter((k) => selection.has(k.id)); }
   function orderedKeys() { return KLE.sortKeys(project.keys); }
   function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  /** ⓘ アイコン (カーソルを合わせると説明が出る)。text の改行はそのまま表示される */
+  function info(text) { return '<span class="tip-i" tabindex="0" role="note" aria-label="説明" data-tip="' + esc(text) + '"></span>'; }
 
   function makeKey(x, y, extra) {
     const k = Object.assign({ id: project.nextId++, x: rnd(x), y: rnd(y), w: 1, h: 1, r: 0, rx: 0, ry: 0, kc: 'KC_NO', pins: null, dirs: {} }, extra || {});
@@ -171,7 +174,7 @@
   }
 
   // ---------------------------------------------------------------- 手順 (ステップ)
-  const STEP_TAB = { 3: 'matrix', 4: 'key', 5: 'key' };
+  const STEP_TAB = { 3: 'km', 4: 'km', 5: 'km' };
 
   function goStep(n) {
     n = Math.max(1, Math.min(6, n));
@@ -234,7 +237,7 @@
       else if (singleSelected() && !singleSelected().pins) text = '選択中の点線のキーに割り当てるスイッチを押してください';
       else text = n ? n + ' 個のキーを記録しました。続けて押してください' : 'スイッチを左上から順に 1 つずつ押してください';
     } else if (step === 4) { ic = 'pointer'; text = 'キーをドラッグして、実際の位置・大きさに合わせます'; }
-    else if (step === 5) { ic = 'keyboard'; text = 'キーを選んで、右の「キー」タブでキーコードを入力できます'; }
+    else if (step === 5) { ic = 'keyboard'; text = 'キーを選んで、左の一覧か右の「キーコード」から設定します'; }
     else if (step === 6) { ic = 'sparkles'; text = 'キーボード名などを入力して書き出します'; }
     el.className = 'banner' + (cls ? ' ' + cls : '');
     el.innerHTML = icon(ic) + '<span>' + esc(text) + '</span>';
@@ -252,11 +255,11 @@
     $('#kcBar').style.width = assigned.length ? (withKc / assigned.length * 100) + '%' : '0';
     const mm = $('#miniMatrix');
     if (inf.mode === 'matrix' || inf.mode === 'direct') {
-      mm.innerHTML = '<div class="callout">' +
+      mm.innerHTML = '<div class="mm-chip">' + icon('grid') +
         (inf.mode === 'matrix'
-          ? 'マトリクス: <b>' + inf.rows.length + ' 行 × ' + inf.cols.length + ' 列</b> (' + esc(inf.diode) + ')'
-          : '直結: <b>' + inf.cols.length + ' ピン</b>') +
-        '<br>行・列の番号は<b>ピンが反応した順</b>に付けています。変えるときは <button class="link" data-tabgo="matrix">マトリクス</button> タブで。</div>';
+          ? '<b>' + inf.rows.length + ' × ' + inf.cols.length + '</b><span>マトリクス (' + esc(inf.diode) + ')</span>'
+          : '<b>' + inf.cols.length + '</b><span>ピン (直結)</span>') +
+        info('行・列の番号は、ピンが反応した順に付けています。\n変えるときは、右の「マトリクス」の「行・列の番号の付け方」で。') + '</div>';
     } else mm.innerHTML = '';
     $('#demoPanel').hidden = !(device && device.kind === 'demo');
   }
@@ -604,6 +607,50 @@
     });
   }
 
+  /** 「次」の枠 (次のキーを置く場所) を出すか */
+  function showCursor() {
+    const sel = singleSelected();
+    return $('#optAutoAdd').checked && step <= 3 && !(sel && !sel.pins);
+  }
+
+  /** 表示するもの (キーと「次」の枠) の範囲 (u) */
+  function contentBox() {
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    const add = (x, y) => { x1 = Math.min(x1, x); y1 = Math.min(y1, y); x2 = Math.max(x2, x); y2 = Math.max(y2, y); };
+    project.keys.forEach((k) => corners(k).forEach((p) => add(p[0], p[1])));
+    // キーがまだ無いときは、普通のキーボードくらいの範囲 (左上に「次」の枠) を表示する
+    if (!isFinite(x1)) return { x1: 0, y1: 0, x2: 15, y2: 5 };
+    if (showCursor()) { add(project.cursor.x, project.cursor.y); add(project.cursor.x + 1, project.cursor.y + 1); }
+    return { x1: x1, y1: y1, x2: x2, y2: y2 };
+  }
+
+  /**
+   * 表示範囲を決める: キーボード全体が画面に収まる倍率 (最大 160%) にして、中央に置く。
+   * 拡大ボタンで userZoom を上げると、はみ出した分はスクロールで見る。
+   * 戻り値: s = 倍率, W / H = SVG の大きさ (px), vx / vy / vw / vh = viewBox
+   */
+  function computeView() {
+    const wrap = $('#canvasWrap');
+    const cw = Math.max(240, wrap.clientWidth || 800), ch = Math.max(240, wrap.clientHeight || 600);
+    const b = contentBox();
+    const bw = Math.max(1, b.x2 - b.x1) * U, bh = Math.max(1, b.y2 - b.y1) * U;
+    const fit = Math.min((cw - 2 * VIEW.side) / bw, (ch - VIEW.top - VIEW.bottom) / bh);
+    const s = Math.max(VIEW.min, Math.min(VIEW.max, fit)) * userZoom;
+    const W = Math.floor(Math.max(cw, bw * s + 2 * VIEW.side)), H = Math.floor(Math.max(ch, bh * s + VIEW.top + VIEW.bottom));
+    const cx = (b.x1 + b.x2) / 2 * U, cy = (b.y1 + b.y2) / 2 * U;
+    const vx = cx - (W / 2) / s;
+    const vy = cy - (VIEW.top + (H - VIEW.top - VIEW.bottom) / 2) / s;
+    return { s: s, W: W, H: H, vx: vx, vy: vy, vw: W / s, vh: H / s };
+  }
+
+  function setZoom(z) {
+    userZoom = Math.max(0.5, Math.min(4, z));
+    renderBoard();
+    const wrap = $('#canvasWrap');
+    wrap.scrollLeft = (wrap.scrollWidth - wrap.clientWidth) / 2;
+    wrap.scrollTop = (wrap.scrollHeight - wrap.clientHeight) / 2;
+  }
+
   function svgEl(name, attrs, parent) {
     const el = document.createElementNS('http://www.w3.org/2000/svg', name);
     for (const a in attrs) el.setAttribute(a, attrs[a]);
@@ -619,16 +666,14 @@
 
   function renderBoard() {
     const svg = $('#board');
-    const b = bounds();
-    const s = U * zoom;
-    // 盤面は表示領域いっぱいに広げる (余白をクリックして次の位置を指定できるように)
-    const wrap = $('#canvasWrap');
-    const minW = ((wrap.clientWidth || 800) - 2) / s, minH = ((wrap.clientHeight || 600) - 2) / s;
-    const W = Math.max(b.w + PAD, minW), H = Math.max(b.h + PAD_TOP, minH);
-    svg.setAttribute('width', W * s);
-    svg.setAttribute('height', H * s);
-    svg.setAttribute('viewBox', [-PAD * U, -PAD_TOP * U, W * U, H * U].join(' '));
+    // ドラッグ中は表示範囲を変えない (キーがマウスの下から逃げないように)。離したら合わせ直す
+    const v = drag && drag.moved && lastView ? lastView : computeView();
+    lastView = v;
+    svg.setAttribute('width', v.W);
+    svg.setAttribute('height', v.H);
+    svg.setAttribute('viewBox', [v.vx, v.vy, v.vw, v.vh].map((n) => rnd(n)).join(' '));
     svg.innerHTML = '';
+    $('#zoomLabel').textContent = Math.round(v.s * 100) + '%';
 
     const defs = svgEl('defs', {}, svg);
     const pat = svgEl('pattern', { id: 'grid', width: U / 4, height: U / 4, patternUnits: 'userSpaceOnUse' }, defs);
@@ -638,8 +683,8 @@
     gradient(defs, 'capSide', '#c9d0dc', '#8e98aa');
     gradient(defs, 'capTop', '#ffffff', '#e2e7ef');
     gradient(defs, 'capHot', '#fff8dc', '#fcd34d');
-    svgEl('rect', { x: -PAD * U, y: -PAD_TOP * U, width: W * U, height: H * U, fill: 'url(#grid)' }, svg);
-    svgEl('rect', { x: -PAD * U, y: -PAD_TOP * U, width: W * U, height: H * U, fill: 'url(#grid1)' }, svg);
+    svgEl('rect', { x: v.vx, y: v.vy, width: v.vw, height: v.vh, fill: 'url(#grid)' }, svg);
+    svgEl('rect', { x: v.vx, y: v.vy, width: v.vw, height: v.vh, fill: 'url(#grid1)' }, svg);
 
     const reversed = new Set(inference.reversedKeys || []);
     project.keys.forEach((k) => {
@@ -673,7 +718,7 @@
     });
 
     // 次のキーの追加位置
-    if ($('#optAutoAdd').checked && step <= 3 && !(singleSelected() && !singleSelected().pins)) {
+    if (showCursor()) {
       const c = project.cursor;
       svgEl('rect', { class: 'cursor-mark', x: c.x * U + 2, y: c.y * U + 2, width: U - 4, height: U - 4, rx: 7 }, svg);
       const t = svgEl('text', { class: 'cursor-text', x: c.x * U + U / 2, y: c.y * U + U / 2 + 4, 'text-anchor': 'middle' }, svg);
@@ -696,14 +741,17 @@
     el.hidden = false;
     const ready = device && device.ready;
     el.innerHTML = ready
-      ? '<div class="big-ico">' + icon('keyboard') + '</div><b>スイッチを押してください</b><span>押したスイッチが、ここに順番に並びます。左上のキーから順に押すときれいに並びます。</span>'
-      : '<div class="big-ico">' + icon('usb') + '</div><b>キーボードが接続されていません</b><span>左のパネルの手順に沿って、KBProbe の書き込みと接続をしてください。実機がない場合は「デモで試す」で体験できます。</span>';
+      ? '<div class="big-ico">' + icon('keyboard') + '</div><b>スイッチを押してください</b><span>左上のキーから順に押すと、ここに並びます</span>'
+      : '<div class="big-ico">' + icon('usb') + '</div><b>キーボードが接続されていません</b><span>左の手順で接続するか、デモで試せます</span>';
   }
 
+  /** 拡大して画面からはみ出しているとき、キーが見える位置までスクロールする */
   function scrollIntoView(k) {
     const wrap = $('#canvasWrap');
-    const s = U * zoom;
-    const px = (k.x + PAD) * s, py = (k.y + PAD_TOP) * s;
+    const v = lastView;
+    if (!v) return;
+    const s = U * v.s;
+    const px = (k.x * U - v.vx) * v.s, py = (k.y * U - v.vy) * v.s;
     if (px < wrap.scrollLeft || px + s > wrap.scrollLeft + wrap.clientWidth) wrap.scrollLeft = px - wrap.clientWidth / 2;
     if (py < wrap.scrollTop || py + s > wrap.scrollTop + wrap.clientHeight) wrap.scrollTop = py - wrap.clientHeight / 2;
   }
@@ -711,16 +759,20 @@
   function renderProps() {
     const el = $('#props');
     const keys = selectedKeys();
+    renderPaletteState();
     if (!keys.length) {
-      el.innerHTML = '<div class="msg info">キーをクリックで選択します。<br>Shift+クリック / ドラッグで複数選択、ドラッグで移動、矢印キーで 0.25u ずつ移動 (Shift で 1u)。</div>';
+      el.innerHTML = '<div class="empty-note">' + icon('pointer') + '<span>配列のキーをクリックで選択</span>' +
+        info('・Shift+クリック / 空いている所からドラッグ: 複数選択\n・ドラッグ: 移動\n・矢印キー: 0.25u ずつ移動 (Shift を押しながらで 1u)\n・ダブルクリック: キーコードを選ぶ') + '</div>';
       return;
     }
     if (keys.length > 1) {
+      const kcs = Array.from(new Set(keys.map((k) => KC.normalize(k.kc))));
       el.innerHTML = '<div class="sel-head"><div class="sel-key">' + keys.length + '</div><div><b>' + keys.length + ' 個のキーを選択中</b><span>まとめて変更できます</span></div></div>' +
+        kcFieldHtml(kcs.length === 1 ? kcs[0] : '', 'キーコード (まとめて設定)') +
         '<div class="props-grid" style="grid-template-columns:1fr 1fr"><label>幅 W<input data-multi="w" type="number" step="0.25" min="0.25"></label>' +
         '<label>高さ H<input data-multi="h" type="number" step="0.25" min="0.25"></label></div>' +
-        '<p class="hint">下のツールバーの幅・回転ボタンもまとめて適用できます。</p>' +
-        '<button class="btn small danger" id="propDelete">' + icon('trash') + '削除</button>';
+        '<div class="row-btns"><button class="btn small danger" id="propDelete">' + icon('trash') + '削除</button></div>';
+      bindKcField(kcs.length === 1 ? kcs[0] : '', (kc) => { pushUndo(); keys.forEach((k) => { k.kc = kc; }); refresh(); });
       el.querySelectorAll('input[data-multi]').forEach((inp) => {
         inp.addEventListener('change', () => {
           const v = parseFloat(inp.value);
@@ -743,33 +795,32 @@
     el.innerHTML =
       '<div class="sel-head"><div class="sel-key">' + esc(KC.display(k.kc) || '') + '</div><div><b>' +
       (pos ? (inference.mode === 'direct' ? '直結 ' + pos[1] : '行 ' + pos[0] + ' / 列 ' + pos[1]) : k.pins ? 'キー' : '未割り当てのキー') +
-      '</b><span>' + (k.pins ? esc(pinText(k.pins[0])) + ' ─ ' + esc(pinText(k.pins[1])) : '選択したままスイッチを押すと割り当て') + '</span></div></div>' +
-      '<label class="props-kc">キーコード<input data-prop="kc" list="kcList" value="' + esc(k.kc || '') + '" placeholder="KC_A" spellcheck="false"></label>' +
+      '</b><span>' + (k.pins ? esc(pinText(k.pins[0])) + ' ─ ' + esc(pinText(k.pins[1])) : '選択したままスイッチを押すと割り当て') + '</span></div>' +
+      '<div class="sel-acts">' + (k.pins ? '<button class="btn small icon-only" id="propUnassign" title="割り当て解除" aria-label="割り当て解除">' + icon('unlink') + '</button>' : '') +
+      '<button class="btn small icon-only danger" id="propDelete" title="キーを削除" aria-label="キーを削除">' + icon('trash') + '</button></div></div>' +
+      kcFieldHtml(k.kc, 'キーコード') +
       '<h4>位置と大きさ (u)</h4>' +
       '<div class="props-grid">' +
       field('x', 'X', 0.25) + field('y', 'Y', 0.25) + field('w', '幅', 0.25) + field('h', '高さ', 0.25) +
-      field('r', '回転°', 5) + field('rx', '中心X', 0.25) + field('ry', '中心Y', 0.25) +
       '</div>' +
+      '<details class="props-more"' + (k.r ? ' open' : '') + '><summary>回転' + (k.r ? ' (' + rnd(k.r) + '°)' : '') + '</summary>' +
+      '<div class="props-grid">' + field('r', '角度°', 5) + field('rx', '中心X', 0.25) + field('ry', '中心Y', 0.25) + '</div></details>' +
       '<h4>配線</h4>' +
       '<dl class="kv">' +
       '<dt>ピン</dt><dd>' + (k.pins ? esc(pinLongText(k.pins[0])) + ' ─ ' + esc(pinLongText(k.pins[1])) : '<span class="muted">未割り当て</span>') + '</dd>' +
       (k.pins ? '<dt>検出</dt><dd>' + esc(dirText) + '</dd>' : '') +
       (k.detect ? '<dt>押した順</dt><dd>' + k.detect + ' 番目</dd>' : '') +
       (k.label ? '<dt>KLE 刻印</dt><dd>' + esc(k.label.replace(/\n/g, ' ')) + '</dd>' : '') +
-      '</dl>' +
-      '<div class="row-btns">' + (k.pins ? '<button class="btn small" id="propUnassign">' + icon('unlink') + '割り当て解除</button>' : '') +
-      '<button class="btn small danger" id="propDelete">' + icon('trash') + '削除</button></div>';
+      '</dl>';
+    bindKcField(k.kc, (kc) => { pushUndo(); k.kc = kc; refresh(); });
     el.querySelectorAll('input[data-prop]').forEach((inp) => {
       inp.addEventListener('change', () => {
         const name = inp.dataset.prop;
+        const v = parseFloat(inp.value);
+        if (!isFinite(v) || ((name === 'w' || name === 'h') && v <= 0)) { refresh(); return; }
         pushUndo();
-        if (name === 'kc') k.kc = inp.value.trim() || 'KC_NO';
-        else {
-          const v = parseFloat(inp.value);
-          if (!isFinite(v) || ((name === 'w' || name === 'h') && v <= 0)) { refresh(); return; }
-          if (name === 'r' && v && !k.r && !k.rx && !k.ry) { k.rx = k.x; k.ry = k.y; }
-          k[name] = v;
-        }
+        if (name === 'r' && v && !k.r && !k.rx && !k.ry) { k.rx = k.x; k.ry = k.y; }
+        k[name] = v;
         refresh();
       });
     });
@@ -796,7 +847,7 @@
     let html = '';
     inf.errors.forEach((e) => { html += '<div class="msg err">' + esc(e) + '</div>'; });
     if (inf.mode === 'empty') {
-      el.innerHTML = html + '<div class="msg info">スイッチを押すと、行ピン・列ピン・ダイオードの向きを自動で判定します。</div>';
+      el.innerHTML = html + '<div class="empty-note">' + icon('keyboard') + '<span>スイッチを押すと自動で判定します</span></div>';
       return;
     }
     const m = project.meta;
@@ -828,12 +879,9 @@
       html += '</table></div>';
     }
 
-    html += '<h4>行・列の番号の付け方</h4><select id="optOrder">' +
+    html += '<h4>行・列の番号の付け方 ' + info('・ピンが反応した順: ピンが最初に反応した順に 0, 1, 2… と番号を付けます。キーを動かしても番号は変わりません。\n・キーの位置順: 上の行・左の列から順に番号を付けます。\n・マイコンのピンの並び順: ピンの番号の順です。\n・手動: 矢印で並べ替えます。') + '</h4><select id="optOrder">' +
       Object.keys(ORDER_LABELS).map((o) => '<option value="' + o + '"' + ((m.order || 'detect') === o ? ' selected' : '') + '>' + ORDER_LABELS[o] + '</option>').join('') +
       '</select>';
-    if ((m.order || 'detect') === 'detect') {
-      html += '<p class="hint">ピンが最初に反応した順に 0, 1, 2… と番号を付けます。キーを動かしても番号は変わりません。</p>';
-    }
     if (m.order === 'manual') {
       const list = (pins, role) => '<div class="order-list' + (role === 'col' ? ' cols' : '') + '">' + pins.map((p, i) =>
         '<span class="order-item"><b>' + i + '</b>' + esc(pinText(p)) +
@@ -843,8 +891,8 @@
       html += '<p class="hint">' + (inf.mode === 'direct' ? 'ピン' : '列') + '</p>' + list(inf.cols, 'col');
     }
     if (inf.mode === 'matrix') {
-      html += '<label class="switch small" style="margin-top:14px"><input type="checkbox" id="optSwap"' + (m.swap ? ' checked' : '') + '><i></i> 行と列を入れ替える</label>' +
-        '<p class="hint">ピンの数が少ない方を行にしています。逆の場合はオンにしてください (ダイオード方向も入れ替わります)。</p>';
+      html += '<div class="with-info" style="margin-top:12px"><label class="switch small"><input type="checkbox" id="optSwap"' + (m.swap ? ' checked' : '') + '><i></i> 行と列を入れ替える</label>' +
+        info('ピンの数が少ない方を行にしています。逆の場合はオンにしてください (ダイオードの向きも入れ替わります)。') + '</div>';
     }
     inf.warnings.forEach((w) => { html += '<div class="msg warn">' + esc(w) + '</div>'; });
     el.innerHTML = html;
@@ -916,7 +964,6 @@
     $('#statusbar').innerHTML = s;
     $('#btnUndo').disabled = !undoStack.length;
     $('#btnRedo').disabled = !redoStack.length;
-    $('#zoomLabel').textContent = Math.round(zoom * 100) + '%';
     const sel = selectedKeys();
     const ws = Array.from(new Set(sel.map((k) => k.w)));
     $('#widthLabel').textContent = ws.length === 1 ? ws[0] + 'u' : '幅';
@@ -1013,9 +1060,9 @@
     svg.addEventListener('pointercancel', end);
     svg.addEventListener('dblclick', (e) => {
       if (e.target.closest('.key')) {
-        setTab('key');
-        const inp = document.querySelector('#props input[data-prop="kc"]');
-        if (inp) { inp.focus(); inp.select(); }
+        setTab('km');
+        const f = $('#kcField');
+        if (f) f.click();
       }
     });
     window.addEventListener('resize', () => renderBoard());
@@ -1384,7 +1431,7 @@
   function renderBoardCards() {
     const b = currentBoard();
     $$('.mcu').forEach((el) => el.classList.toggle('on', el.dataset.mcu === b.id));
-    $('#probeHint').textContent = b.hint;
+    $('#probeHint').dataset.tip = b.hint;
   }
 
   async function loadProbeFirmware(name) {
@@ -1912,38 +1959,60 @@
   let qmkStageMsg = null;      // ビルド中の段階の表示 (QMK の部品のダウンロード中など)
   let qmkKeymap = ls.get('kbmm.keymap', 'via');
 
+  /** ビルドするマイコンの種類 ('avr' = Pro Micro など, 'arm' = RP2040 など) */
+  function currentArch() {
+    const t = Ex.TARGETS[project.meta.target] || Ex.TARGETS.promicro;
+    return t.avr ? 'avr' : 'arm';
+  }
+
+  const KEYMAP_INFO = {
+    via: 'VIA 対応のファームウェアを作ります。usevia.app (ブラウザ) でキー配置を変えられます。',
+    vial: 'Vial 対応のファームウェアを作ります。Vial アプリでキー配置を変えられます (配列はファームウェアに入るので、JSON の読み込みは不要です)。',
+    default: 'いま決めたキーコードで固定したファームウェアを作ります (VIA / Vial は使いません)。',
+  };
+
   async function renderQmkBox(force) {
     const el = $('#qmkBox');
     if (!desktop) {
-      el.innerHTML = '<b>ブラウザ版ではビルドできません。</b><br>' +
-        '<a href="' + REPO_URL + '/releases/latest" target="_blank" rel="noopener">デスクトップ版</a> なら QMK CLI を使ってビルドから書き込みまでできます。' +
-        'または「QMK 一式」の ZIP を自分でビルドし、下のボタンでできたファイルを書き込みます。';
+      el.innerHTML = '<div class="qmk-line"><b>ブラウザ版ではビルドできません</b>' +
+        info('デスクトップ版なら、QMK CLI を使ってビルドから書き込みまでできます。\nブラウザ版では「QMK 一式」の ZIP を自分でビルドし、下のボタンでできたファイルを書き込みます。') + '</div>' +
+        '<a href="' + REPO_URL + '/releases/latest" target="_blank" rel="noopener">デスクトップ版をダウンロード</a>';
       return;
     }
     if (!qmk || force) {
       el.innerHTML = '<span class="muted">QMK CLI を確認しています…</span>';
-      try { qmk = await desktop.qmkInfo(); } catch (e) { qmk = { found: false, error: e.message }; }
+      try { qmk = await desktop.qmkInfo({ arch: currentArch() }); } catch (e) { qmk = { found: false, error: e.message }; }
     }
     if (!qmk.found || !qmk.qmkHome) {
-      el.innerHTML = (qmk.found ? '<div class="msg warn">' + esc(qmk.error || '') + '</div>' : '<b>QMK CLI が見つかりません。</b> インストールすると、ここでビルドから書き込みまでできます。') +
-        '<ul style="margin:6px 0;padding-left:18px">' +
+      el.innerHTML = (qmk.found ? '<div class="msg warn">' + esc(qmk.error || '') + '</div>' : '<div class="qmk-line"><b>QMK CLI が見つかりません</b>' +
+        info('QMK CLI をインストールすると、ここでビルドから書き込みまでできます。') + '</div>') +
+        '<ul class="qmk-install">' +
         '<li>Windows: <a href="https://msys.qmk.fm" target="_blank" rel="noopener">QMK MSYS</a> をインストール</li>' +
         '<li>macOS: <code>brew install qmk/qmk/qmk</code></li>' +
         '<li>Linux: <code>python3 -m pip install --user qmk</code></li>' +
-        '<li>そのあと <code>qmk setup</code> を実行</li>' +
-        '<li>Vial を使う場合: <a href="https://get.vial.today/docs/porting-to-via.html" target="_blank" rel="noopener">vial-qmk</a> を clone して <code>qmk config user.qmk_home=&lt;vial-qmk の場所&gt;</code> (足りない部品はビルド時に自動でダウンロードします)</li></ul>' +
+        '<li>そのあと <code>qmk setup</code> を実行</li></ul>' +
         '<button class="btn small" id="btnQmkRecheck">' + icon('refresh') + 'もう一度確認</button>';
       $('#btnQmkRecheck').addEventListener('click', () => renderQmkBox(true));
       return;
     }
-    if (qmkKeymap === 'vial' && !qmk.vial) qmkKeymap = 'via';
-    const seg = (id, label, ok) => '<button data-km="' + id + '"' + (qmkKeymap === id ? ' class="on"' : '') + (ok ? '' : ' disabled') + '>' + label + '</button>';
-    el.innerHTML = '<b>QMK CLI</b> でビルドして、そのまま書き込みます。' +
-      '<div class="seg">' + seg('via', 'VIA', true) + seg('vial', 'Vial', qmk.vial) + seg('default', '標準', true) + '</div>' +
-      (qmk.vial ? '' : '<div class="hint" style="margin:0 0 6px">Vial でビルドするには、qmk_home を vial-qmk にします。</div>') +
-      ((qmk.missing || []).length ? '<div class="msg warn">qmk_firmware に足りない部品があります (' + esc(qmk.missing.join(', ')) + ')。' +
-        'ビルドするときに自動でダウンロードします (初回だけ、数分かかります)。</div>' : '') +
-      '<div class="path">qmk_home: ' + esc(qmk.qmkHome) + '</div>' +
+    const seg = (id, label) => '<button data-km="' + id + '"' + (qmkKeymap === id ? ' class="on"' : '') + '>' + label + '</button>';
+    const vial = qmkKeymap === 'vial';
+    const vialHome = qmk.vial ? qmk.qmkHome : qmk.vialHome;
+    const home = vial ? vialHome : qmk.qmkHome;
+    const missing = vial ? (qmk.vial ? qmk.missing : qmk.vialMissing) || [] : qmk.missing || [];
+    let note = '';
+    if (vial && !vialHome) {
+      note = '<div class="msg info">初回のビルドで Vial 用の QMK を自動でダウンロードします ' +
+        info('vial-qmk をダウンロードします。ディスクを約 300 MB (RP2040 は約 750 MB) 使い、数分かかることがあります。\nダウンロード先: ' +
+          (qmk.vialDest || '~/vial-qmk') + '\nいつもの qmk_firmware はそのまま使えます。') + '</div>';
+    } else if (missing.length) {
+      note = '<div class="msg warn">足りない部品 (' + esc(missing.join(', ')) + ') をビルドの前にダウンロードします。' +
+        info('QMK の部品 (サブモジュール) です。初回だけ、数分かかります。') + '</div>';
+    }
+    el.innerHTML = '<div class="seg">' + seg('via', 'VIA') + seg('vial', 'Vial') + seg('default', '標準') + '</div>' +
+      '<div class="qmk-line muted">' + esc(qmkKeymap === 'via' ? 'usevia.app で配列を変える' : vial ? 'Vial アプリで配列を変える' : 'キーマップを固定') + info(KEYMAP_INFO[qmkKeymap] || '') + '</div>' +
+      note +
+      '<div class="path" title="ビルドに使う QMK のフォルダ">' + icon('folder') + esc(home || qmk.vialDest || '') + '</div>' +
       '<button class="btn primary wide" id="btnBuildFlash" style="margin-top:10px">' + icon('bolt') + 'ビルドして書き込む</button>';
     el.querySelectorAll('[data-km]').forEach((b) => b.addEventListener('click', () => {
       qmkKeymap = b.dataset.km;
@@ -1966,8 +2035,10 @@
     const buildMsg = 'QMK でビルドしています (kbmm/' + esc(kb) + ', ' + esc(keymap) + ')…<br><span class="muted">初めてのビルドは数分かかることがあります。</span>';
     W.msg(buildMsg);
     qmkStageMsg = (stage) => {
-      if (stage === 'submodule') {
-        W.msg('QMK の部品 (lib/lufa など) をダウンロードしています…<br><span class="muted">qmk_firmware に足りない部品があったため、自動で取得しています (初回だけ、数分かかります)。進み具合は「詳しいログ」で見られます。</span>');
+      if (stage === 'vial') {
+        W.msg('Vial 用の QMK (vial-qmk) をダウンロードしています…<br><span class="muted">初回だけ、数分かかります。進み具合は「詳しいログ」で見られます。</span>');
+      } else if (stage === 'submodule') {
+        W.msg('QMK の部品 (lib/lufa など) をダウンロードしています…<br><span class="muted">QMK に足りない部品があったため、自動で取得しています (初回だけ、数分かかります)。進み具合は「詳しいログ」で見られます。</span>');
       } else if (stage === 'compile') {
         W.msg(buildMsg);
       }
@@ -1976,12 +2047,14 @@
     W.closable(false);
     let r;
     try {
-      r = await desktop.qmkBuild({ kb: kb, keymap: keymap, files: files });
+      r = await desktop.qmkBuild({ kb: kb, keymap: keymap, files: files, arch: currentArch() });
     } catch (e) {
       r = { ok: false, error: e.message };
     }
     qmkStageMsg = null;
     W.closable(true);
+    qmk = null;                 // vial-qmk や部品をダウンロードしたかもしれないので、次に表示するときに確認し直す
+    if (step === 6) renderQmkBox(true);
     if (j.cancelled) return;
     if (!r.ok) {
       const reasons = (r.reasons || []).length
@@ -2103,26 +2176,205 @@
   function openWelcome() { $('#welcome').hidden = false; }
   function closeWelcome() { $('#welcome').hidden = true; ls.set('kbmm.welcomed', true); }
 
-  // ---------------------------------------------------------------- 初期化
-  const PALETTE = [
-    ['特殊', [['QK_BOOT', '書込モード'], ['MO(1)', ''], ['MO(2)', ''], ['TG(1)', ''], ['KC_TRNS', '透過'], ['KC_NO', 'なし']]],
-    ['日本語配列', [['KC_GRV', '半/全'], ['KC_INT1', ''], ['KC_INT3', ''], ['KC_INT4', ''], ['KC_INT5', ''], ['KC_INT2', ''], ['KC_LNG1', 'Mac'], ['KC_LNG2', 'Mac']]],
-    ['メディア', [['KC_MUTE', ''], ['KC_VOLD', ''], ['KC_VOLU', ''], ['KC_MPRV', ''], ['KC_MPLY', ''], ['KC_MNXT', '']]],
-    ['その他', [['KC_APP', ''], ['KC_PSCR', ''], ['KC_CAPS', ''], ['KC_LGUI', ''], ['KC_RGUI', ''], ['KC_BTN1', 'クリック']]],
-  ];
+  // ---------------------------------------------------------------- キーコードの選択 (種類別)
+  let kcCat = ls.get('kbmm.kcCat', 'basic');
+  let palQuery = '';
 
+  function catOf(kc) {
+    const n = KC.normalize(kc);
+    const c = KC.CATEGORIES.find((x) => x.keys.some((e) => e[0] === n));
+    return c ? c.id : null;
+  }
+
+  /** キーコードのボタン (表示名を大きく、名前が違うときは QMK の名前を小さく) */
+  function kcButton(e, current) {
+    const kc = e[0];
+    const label = KC.display(kc) || (kc === 'KC_NO' ? '—' : kc);
+    const code = kc.replace(/^KC_/, '');
+    const on = current && KC.normalize(current) === kc;
+    return '<button class="kc-btn' + (on ? ' on' : '') + '" data-kc="' + esc(kc) + '" title="' + esc(kc + (e[1] ? '\n' + e[1] : '')) + '">' +
+      '<b>' + esc(label) + '</b>' + (code !== label ? '<small>' + esc(code) + '</small>' : '') + '</button>';
+  }
+
+  function kcList(cat, q) {
+    if (q) return KC.search(q);
+    const c = KC.CATEGORIES.find((x) => x.id === cat) || KC.CATEGORIES[0];
+    return c.keys;
+  }
+
+  /** 選択中のキーにキーコードを設定する (1 つなら次のキーへ進む) */
+  function applyKeycode(kc) {
+    const keys = selectedKeys();
+    if (!keys.length) { toast('先に配列のキーを選択してください'); return; }
+    if (keys.length === 1) { setKeycode(keys[0], kc); return; }
+    pushUndo();
+    keys.forEach((k) => { k.kc = kc; });
+    refresh();
+  }
+
+  // STEP 5 の一覧: 種類をドロップダウンで選び、その種類のキーコードを並べる
   function buildPalette() {
-    $('#kcPalette').innerHTML = PALETTE.map((g) => '<div class="kc-group"><b>' + g[0] + '</b><div>' + g[1].map((e) =>
-      '<button class="kc-btn" data-kc="' + esc(e[0]) + '" title="' + esc(e[0]) + '">' + esc(KC.display(e[0]) || e[0]) +
-      (e[1] ? '<small>' + esc(e[1]) + '</small>' : '') + '</button>').join('') + '</div></div>').join('');
-    $$('.kc-btn').forEach((b) => b.addEventListener('click', () => {
-      const keys = selectedKeys();
-      if (!keys.length) { toast('先にキーを選択してください'); return; }
-      if (keys.length === 1) { setKeycode(keys[0], b.dataset.kc); return; }
-      pushUndo();
-      keys.forEach((k) => { k.kc = b.dataset.kc; });
-      refresh();
-    }));
+    $('#kcPalette').innerHTML =
+      '<div class="kc-toolbar"><select id="kcCat" aria-label="キーコードの種類">' +
+      KC.CATEGORIES.map((c) => '<option value="' + c.id + '">' + esc(c.name) + ' (' + c.keys.length + ')</option>').join('') + '</select>' +
+      '<div class="kc-search">' + icon('search') + '<input id="kcSearch" placeholder="検索" spellcheck="false" aria-label="キーコードを検索"></div></div>' +
+      '<div class="kc-grid" id="kcGrid"></div>';
+    $('#kcCat').value = kcCat;
+    $('#kcCat').addEventListener('change', (e) => {
+      kcCat = e.target.value; ls.set('kbmm.kcCat', kcCat);
+      palQuery = ''; $('#kcSearch').value = '';
+      renderPaletteState();
+    });
+    $('#kcSearch').addEventListener('input', (e) => { palQuery = e.target.value; renderPaletteState(); });
+    $('#kcGrid').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-kc]');
+      if (b) applyKeycode(b.dataset.kc);
+    });
+    renderPaletteState();
+  }
+
+  function renderPaletteState() {
+    const grid = $('#kcGrid');
+    if (!grid) return;
+    const sel = singleSelected();
+    const list = kcList(kcCat, palQuery);
+    grid.innerHTML = list.map((e) => kcButton(e, sel && sel.kc)).join('') || '<span class="muted">見つかりません</span>';
+    $('#kcCat').value = kcCat;
+    $('#kcCat').disabled = !!palQuery;
+  }
+
+  // 右のパネルのキーコード: 押すと種類別の一覧 (ドロップダウン) が開く
+  function kcFieldHtml(kc, label) {
+    const n = kc ? KC.normalize(kc) : '';
+    const desc = n ? KC.describe(n) : '';
+    return '<div class="props-kc"><span class="lbl">' + esc(label) + '</span>' +
+      '<button class="kc-field" id="kcField" aria-haspopup="listbox">' +
+      '<span class="kc-cap">' + esc(n ? (KC.display(n) || '—') : '…') + '</span>' +
+      '<span class="kc-name"><b>' + esc(n || '(いろいろ)') + '</b><small>' + esc(desc || (n === 'KC_NO' ? 'なし' : n ? '' : '選んだキーのキーコードが違います')) + '</small></span>' +
+      icon('chevD') + '</button></div>';
+  }
+
+  function bindKcField(current, onPick) {
+    const f = $('#kcField');
+    if (!f) return;
+    f.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!$('#kcPop').hidden && kcPop.anchor === f) { closeKcPop(); return; }
+      openKcPop(f, current, onPick);
+    });
+  }
+
+  const kcPop = { anchor: null, onPick: null, current: '', cat: null, q: '' };
+
+  function openKcPop(anchor, current, onPick) {
+    const el = $('#kcPop');
+    kcPop.anchor = anchor; kcPop.onPick = onPick; kcPop.current = current || ''; kcPop.q = '';
+    kcPop.cat = catOf(current) || kcCat;
+    el.innerHTML =
+      '<div class="kp-head"><div class="kc-search">' + icon('search') +
+      '<input id="kpSearch" placeholder="検索 (例: enter、音量、F5)" spellcheck="false" aria-label="キーコードを検索"></div></div>' +
+      '<div class="kp-main"><div class="kp-cats" role="tablist">' +
+      KC.CATEGORIES.map((c) => '<button data-cat="' + c.id + '" role="tab">' + esc(c.name) + '</button>').join('') +
+      '</div><div class="kc-grid kp-grid" id="kpGrid"></div></div>' +
+      '<div class="kp-foot"><label for="kpCustom">直接入力</label><input id="kpCustom" spellcheck="false" placeholder="例: LCTL(KC_C)" value="' + esc(current || '') + '">' +
+      '<button class="btn small primary" id="kpApply">設定</button>' +
+      info('一覧にないキーコードは QMK の書き方で入力します。\n例: LCTL(KC_C) = Ctrl+C、LSFT(KC_1) = !、LT(2, KC_A) = 長押しでレイヤー 2') + '</div>';
+    el.hidden = false;
+    anchor.setAttribute('aria-expanded', 'true');
+    renderKcPop();
+    positionKcPop();
+    const pick = (kc) => { const cb = kcPop.onPick; closeKcPop(); if (cb) cb(KC.normalize(kc)); };
+    el.querySelector('.kp-cats').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-cat]');
+      if (!b) return;
+      kcPop.cat = b.dataset.cat; kcPop.q = ''; $('#kpSearch').value = '';
+      kcCat = kcPop.cat; ls.set('kbmm.kcCat', kcCat);
+      renderKcPop();
+      renderPaletteState();
+    });
+    $('#kpGrid').addEventListener('click', (e) => { const b = e.target.closest('[data-kc]'); if (b) pick(b.dataset.kc); });
+    $('#kpSearch').addEventListener('input', (e) => { kcPop.q = e.target.value; renderKcPop(); });
+    $('#kpSearch').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { const first = $('#kpGrid [data-kc]'); if (first) pick(first.dataset.kc); }
+    });
+    const custom = () => { const v = $('#kpCustom').value.trim(); if (v) pick(v); };
+    $('#kpApply').addEventListener('click', custom);
+    $('#kpCustom').addEventListener('keydown', (e) => { if (e.key === 'Enter') custom(); });
+    $('#kpSearch').focus();
+  }
+
+  function renderKcPop() {
+    $$('#kcPop .kp-cats button').forEach((b) => b.classList.toggle('on', !kcPop.q && b.dataset.cat === kcPop.cat));
+    const list = kcList(kcPop.cat, kcPop.q);
+    $('#kpGrid').innerHTML = list.map((e) => kcButton(e, kcPop.current)).join('') || '<span class="muted">見つかりません。下の「直接入力」も使えます</span>';
+  }
+
+  function positionKcPop() {
+    const el = $('#kcPop');
+    const r = kcPop.anchor.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    el.style.maxHeight = '';
+    const w = el.offsetWidth, h = el.offsetHeight;
+    const below = vh - r.bottom - 14, above = r.top - 14;
+    let left = Math.max(8, Math.min(r.right, vw - 8) - w), top;
+    if (h <= below) top = r.bottom + 6;                      // 下に開く
+    else if (h <= above) top = r.top - h - 6;                // 上に開く
+    else if (r.left - w - 14 >= 8) {                         // 上下に入らなければ、欄を隠さないように左に開く
+      left = r.left - w - 8;
+      if (h > vh - 16) el.style.maxHeight = (vh - 16) + 'px';
+      top = Math.max(8, Math.min(r.top - 40, vh - el.offsetHeight - 8));
+    } else if (below >= above) { el.style.maxHeight = below + 'px'; top = r.bottom + 6; }
+    else { el.style.maxHeight = above + 'px'; top = r.top - el.offsetHeight - 6; }
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+  }
+
+  function closeKcPop() {
+    if (kcPop.anchor) kcPop.anchor.setAttribute('aria-expanded', 'false');
+    $('#kcPop').hidden = true;
+    $('#kcPop').innerHTML = '';
+    kcPop.anchor = null; kcPop.onPick = null;
+  }
+
+  // ---------------------------------------------------------------- ⓘ の説明 (ツールチップ)
+  function initTips() {
+    const tip = $('#tip');
+    let cur = null;
+    const show = (el) => {
+      const text = el.dataset.tip;
+      if (!text) return;
+      cur = el;
+      tip.textContent = text;
+      tip.hidden = false;
+      const r = el.getBoundingClientRect();
+      const tw = tip.offsetWidth, th = tip.offsetHeight;
+      const x = Math.max(8, Math.min(window.innerWidth - tw - 8, r.left + r.width / 2 - tw / 2));
+      let y = r.bottom + 9;
+      const above = y + th > window.innerHeight - 8;
+      if (above) y = Math.max(8, r.top - th - 9);
+      tip.style.left = x + 'px';
+      tip.style.top = y + 'px';
+      tip.classList.toggle('above', above);
+      tip.style.setProperty('--ax', Math.round(r.left + r.width / 2 - x) + 'px');
+    };
+    const hide = () => { cur = null; tip.hidden = true; };
+    document.addEventListener('mouseover', (e) => {
+      const el = e.target.closest && e.target.closest('.tip-i');
+      if (el) { if (el !== cur) show(el); } else if (cur && cur !== document.activeElement) hide();
+    });
+    document.addEventListener('focusin', (e) => { const el = e.target.closest && e.target.closest('.tip-i'); if (el) show(el); });
+    document.addEventListener('focusout', (e) => { if (e.target === cur) hide(); });
+    // クリック (タッチ) でも開閉する。ラベルの中にあってもチェックボックスは切り替えない
+    document.addEventListener('click', (e) => {
+      const el = e.target.closest && e.target.closest('.tip-i');
+      if (!el) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (cur === el && !tip.hidden) hide(); else show(el);
+    }, true);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide);
+    $$('.tip-i').forEach((el) => { el.tabIndex = 0; el.setAttribute('role', 'note'); el.setAttribute('aria-label', '説明'); });
   }
 
   function init() {
@@ -2134,9 +2386,20 @@
       o.textContent = Ex.TARGETS[k].label;
       sel.appendChild(o);
     });
-    $('#kcList').innerHTML = KC.ALL.map((k) => '<option value="' + esc(k) + '">').join('');
     $('#lnkRepo').href = REPO_URL;
     buildPalette();
+    initTips();
+    $('#btnClearLog').addEventListener('click', () => { $('#log').textContent = ''; });
+    // キーコードの一覧: 外をクリック / Esc で閉じる、画面の大きさが変わったら閉じる
+    document.addEventListener('mousedown', (e) => {
+      if ($('#kcPop').hidden) return;
+      if (e.target.closest('#kcPop') || (kcPop.anchor && kcPop.anchor.contains(e.target)) || e.target.closest('#tip')) return;
+      closeKcPop();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !$('#kcPop').hidden) { e.preventDefault(); e.stopImmediatePropagation(); closeKcPop(); }
+    }, true);
+    window.addEventListener('resize', () => { if (!$('#kcPop').hidden) closeKcPop(); });
 
     // 幅メニュー
     const wm = $('#widthMenu');
@@ -2202,6 +2465,7 @@
     ['#metaName', '#metaManufacturer', '#metaMaintainer', '#metaVid', '#metaPid', '#metaTarget'].forEach((s) => {
       $(s).addEventListener('change', readMetaForm);
     });
+    $('#metaTarget').addEventListener('change', () => { if (desktop) renderQmkBox(true); });
     $$('[data-export]').forEach((b) => b.addEventListener('click', () => doExport(b.dataset.export)));
     $('#btnFlashFile').addEventListener('click', () => pickFirmwareFile('qmk'));
     $('#btnSaveProject').addEventListener('click', saveProject);
@@ -2228,8 +2492,15 @@
     $('#btnRotR').addEventListener('click', () => rotate(15));
     $('#btnUndo').addEventListener('click', undo);
     $('#btnRedo').addEventListener('click', redo);
-    $('#btnZoomIn').addEventListener('click', () => { zoom = Math.min(2, rnd(zoom + 0.1)); refresh(); });
-    $('#btnZoomOut').addEventListener('click', () => { zoom = Math.max(0.4, rnd(zoom - 0.1)); refresh(); });
+    $('#btnZoomIn').addEventListener('click', () => setZoom(userZoom * 1.25));
+    $('#btnZoomOut').addEventListener('click', () => setZoom(userZoom / 1.25));
+    $('#btnZoomFit').addEventListener('click', () => setZoom(1));
+    // Ctrl (Mac は ⌘) + ホイールで拡大・縮小
+    $('#canvasWrap').addEventListener('wheel', (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      setZoom(userZoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+    }, { passive: false });
 
     // ファイル
     $('#btnNew').addEventListener('click', () => {

@@ -37,12 +37,14 @@ contextBridge.exposeInMainWorld('kbmmDesktop', {
   cancelUf2: () => ipcRenderer.send('uf2:cancel'),
 
   /** QMK CLI */
-  qmkInfo: () => ipcRenderer.invoke('qmk:info'),
+  /** opts: { arch: 'avr' | 'arm' } そのマイコンのビルドに使う部品だけを調べる */
+  qmkInfo: (opts) => ipcRenderer.invoke('qmk:info', opts || {}),
+  /** opts: { kb, keymap, files, arch }。keymap が 'vial' なら vial-qmk でビルドする (無ければダウンロード) */
   qmkBuild: (opts) => ipcRenderer.invoke('qmk:build', opts),
   onQmkLog(cb) {
     ipcRenderer.on('qmk:log', (event, text) => cb(text));
   },
-  /** ビルドの段階 ('submodule' = QMK の部品をダウンロード中, 'compile' = ビルド中) */
+  /** ビルドの段階 ('vial' = vial-qmk をダウンロード中, 'submodule' = QMK の部品をダウンロード中, 'compile' = ビルド中) */
   onQmkStatus(cb) {
     ipcRenderer.on('qmk:status', (event, stage) => cb(stage));
   },

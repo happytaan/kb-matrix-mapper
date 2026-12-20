@@ -11,7 +11,9 @@ const path = require('path');
 const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
 const ROOT = path.join(__dirname, '..');
 const UsbIds = require(path.join(ROOT, 'app', 'js', 'usbids.js'));
-const { listSubmodules, isEmptyDir, missingSubmodules, submoduleLogFilter, moduleGitDir } = require('./submodules');
+const {
+  listSubmodules, isEmptyDir, missingSubmodules, requiredSubmodules, isQmkTree, isVialQmk, isShallow, submoduleLogFilter, moduleGitDir,
+} = require('./submodules');
 
 let win = null;
 let pendingPortCallback = null;
@@ -378,19 +380,83 @@ async function findQmkHome(q) {
   return m && m[1] && m[1] !== 'None' ? toNativePath(m[1]) : '';
 }
 
-async function qmkInfo() {
+const VIAL_QMK_URL = 'https://github.com/vial-kb/vial-qmk.git';
+
+/** vial-qmk を探す場所 (ホームフォルダと、qmk_firmware の隣) */
+function vialCandidates(qmkHome) {
+  const list = [path.join(os.homedir(), 'vial-qmk')];
+  if (qmkHome) list.push(path.join(path.dirname(qmkHome), 'vial-qmk'));
+  return list;
+}
+
+/** opts.arch ('avr' / 'arm') を渡すと、そのマイコンのビルドに使う部品だけを調べる */
+async function qmkInfo(opts) {
+  const arch = opts && (opts.arch === 'avr' || opts.arch === 'arm') ? opts.arch : '';
   const q = findQmk();
   if (!q) return { found: false };
   const home = await findQmkHome(q);
-  const ok = home && exists(path.join(home, 'keyboards'));
+  const ok = isQmkTree(home);
+  const vialIsHome = ok && isVialQmk(home);
+  const vialHome = vialIsHome ? home : ok ? (vialCandidates(home).find(isVialQmk) || '') : '';
+  const need = (h) => (arch ? requiredSubmodules(h, arch) : undefined);
   return {
     found: true,
     label: q.label,
     qmkHome: ok ? home : '',
-    vial: ok && exists(path.join(home, 'quantum', 'vial.c')),
-    missing: ok ? missingSubmodules(home) : [],
+    vial: vialIsHome,
+    vialHome: vialHome,
+    vialDest: path.join(os.homedir(), 'vial-qmk'),
+    missing: ok ? missingSubmodules(home, need(home)) : [],
+    vialMissing: vialHome && !vialIsHome ? missingSubmodules(vialHome, need(vialHome)) : [],
     error: ok ? '' : 'qmk_firmware の場所が設定されていません。ターミナルで "qmk setup" を実行してください。',
   };
+}
+
+/** コマンドを実行して、出力を読みやすくしてログに出す。outs に出力を集める */
+async function runLogged(q, argv, cwd, outs) {
+  send('qmk:log', '$ ' + argv.join(' ') + '\n');
+  const filter = submoduleLogFilter();
+  const r = await runCmd(q, argv, cwd, (t) => { const f = filter(t); if (f) send('qmk:log', f); });
+  const f = filter.flush();
+  if (f) send('qmk:log', f);
+  if (outs) outs.push(r.out);
+  return r;
+}
+
+const gitArgs = (args) => ['git', '-c', 'core.longpaths=true'].concat(args);
+
+/**
+ * Vial 用の QMK (vial-qmk) を dest にダウンロードする。
+ * 履歴を省いて (--depth 1) 取得し、部品 (サブモジュール) はビルドの前に必要なものだけ取得する。
+ */
+async function setupVial(q, dest) {
+  send('qmk:status', 'vial');
+  send('qmk:log', 'Vial 用の QMK (vial-qmk) をダウンロードします (初回だけ、数分かかります)。\n場所: ' + dest + '\n');
+  let entries = null;
+  try { entries = fs.readdirSync(dest); } catch (e) { /* まだ無い */ }
+  if (entries && entries.length) {
+    return {
+      ok: false,
+      error: dest + ' に別のフォルダがあるため、vial-qmk をダウンロードできません。',
+      reasons: ['フォルダの名前を変えるか、vial-qmk を別の場所に用意して "qmk config user.qmk_home=<vial-qmk の場所>" を実行してください。'],
+    };
+  }
+  const outs = [];
+  await runLogged(q, gitArgs(['clone', '--depth', '1', '--progress', VIAL_QMK_URL, path.basename(dest)]), path.dirname(dest), outs);
+  if (!isVialQmk(dest)) {
+    // 途中で止まったときは、次にやり直せるように、ここで作ったフォルダを消しておく
+    try { fs.rmSync(dest, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { outs.push('error: ' + dest + ' を消せません: ' + e.message); }
+    return {
+      ok: false,
+      error: 'vial-qmk をダウンロードできませんでした。',
+      reasons: qmkErrors(outs.join('\n')).concat([
+        'インターネットにつながっているか確認してください。',
+        'ターミナル (Windows は QMK MSYS) でホームフォルダに移動して "git clone --depth 1 ' + VIAL_QMK_URL + '" を実行してから、もう一度ビルドしてください。',
+      ]),
+    };
+  }
+  send('qmk:log', 'vial-qmk をダウンロードしました。\n');
+  return { ok: true, home: dest };
 }
 
 /**
@@ -412,25 +478,22 @@ async function fetchSubmodules(q, home, missing) {
     };
   }
   const outs = [];
-  const step = async (argv) => {
-    send('qmk:log', '$ ' + argv.join(' ') + '\n');
-    const filter = submoduleLogFilter();
-    const r = await runCmd(q, argv, home, (t) => { const f = filter(t); if (f) send('qmk:log', f); });
-    const f = filter.flush();
-    if (f) send('qmk:log', f);
-    outs.push(r.out);
-    return r;
-  };
-  const git = (args) => ['git', '-c', 'core.longpaths=true'].concat(args);
+  const step = (argv) => runLogged(q, argv, home, outs);
+  const git = gitArgs;
+  // 履歴を省いて取得したフォルダ (このアプリがダウンロードした vial-qmk など) は、部品も履歴を省いて取得する
+  const shallow = isShallow(home);
+  const depth = shallow ? ['--depth', '1'] : ['--recursive'];
+  const left = () => missingSubmodules(home, missing);
 
   await step(git(['submodule', 'status', '--'].concat(missing)));    // 調査用に状態を残す
-  await step(['qmk', 'git-submodule']);
-  let still = missingSubmodules(home);
+  if (shallow) await step(git(['submodule', 'update', '--init', '--progress'].concat(depth, ['--'], missing)));
+  else await step(['qmk', 'git-submodule']);
+  let still = left();
 
   if (still.length) {
     send('qmk:log', '\n部品のフォルダが空のままです (' + still.join(', ') + ')。部品のファイルを取り出し直します。\n');
-    await step(git(['submodule', 'update', '--init', '--force', '--recursive', '--progress', '--'].concat(still)));
-    still = missingSubmodules(home);
+    await step(git(['submodule', 'update', '--init', '--force', '--progress'].concat(depth, ['--'], still)));
+    still = left();
   }
 
   if (still.length) {
@@ -447,8 +510,8 @@ async function fetchSubmodules(q, home, missing) {
         try { fs.rmSync(gd, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { outs.push('error: ' + gd + ' を消せません: ' + e.message); }
       }
     }
-    await step(git(['submodule', 'update', '--init', '--recursive', '--progress', '--'].concat(still)));
-    still = missingSubmodules(home);
+    await step(git(['submodule', 'update', '--init', '--progress'].concat(depth, ['--'], still)));
+    still = left();
   }
 
   if (still.length) {
@@ -465,7 +528,7 @@ async function fetchSubmodules(q, home, missing) {
   return { ok: true };
 }
 
-ipcMain.handle('qmk:info', () => qmkInfo());
+ipcMain.handle('qmk:info', (event, opts) => qmkInfo(opts));
 
 /** ビルドの出力からエラーの行を取り出す (画面に理由として出す) */
 function qmkErrors(out) {
@@ -480,19 +543,30 @@ function qmkErrors(out) {
   return picked;
 }
 
-ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
+ipcMain.handle('qmk:build', async (event, { kb, keymap, files, arch }) => {
   if (!/^[a-z0-9_]+$/.test(kb)) return { ok: false, error: 'キーボード名が不正です' };
   if (!/^[a-z0-9_]+$/.test(keymap)) return { ok: false, error: 'キーマップ名が不正です' };
-  const info = await qmkInfo();
+  const info = await qmkInfo({ arch: arch });
   if (!info.found) return { ok: false, error: 'QMK CLI が見つかりません' };
   if (!info.qmkHome) return { ok: false, error: info.error };
   const q = findQmk();
-  if (info.missing && info.missing.length) {
-    const f = await fetchSubmodules(q, info.qmkHome, info.missing);
+  // Vial は vial-qmk でビルドする (qmk_home が vial-qmk でなければ、別に用意した vial-qmk を使う)
+  let home = info.qmkHome;
+  if (keymap === 'vial' && !info.vial) {
+    home = info.vialHome;
+    if (!home) {
+      const v = await setupVial(q, info.vialDest);
+      if (!v.ok) return v;
+      home = v.home;
+    }
+  }
+  const missing = missingSubmodules(home, arch === 'avr' || arch === 'arm' ? requiredSubmodules(home, arch) : undefined);
+  if (missing.length) {
+    const f = await fetchSubmodules(q, home, missing);
     if (!f.ok) return f;
   }
   send('qmk:status', 'compile');
-  const base = path.join(info.qmkHome, 'keyboards', 'kbmm');
+  const base = path.join(home, 'keyboards', 'kbmm');
   const kbDir = path.join(base, kb);
   fs.rmSync(kbDir, { recursive: true, force: true });
   for (const f of files) {
@@ -503,11 +577,12 @@ ipcMain.handle('qmk:build', async (event, { kb, keymap, files }) => {
   }
   // 前回のビルド結果 (別のボード向けの .uf2 など) を取り違えないよう、先に消しておく
   const stem = 'kbmm_' + kb + '_' + keymap;
-  const outputs = ['.uf2', '.hex', '.bin'].map((e) => path.join(info.qmkHome, stem + e));
+  const outputs = ['.uf2', '.hex', '.bin'].map((e) => path.join(home, stem + e));
   for (const f of outputs) { try { fs.rmSync(f, { force: true }); } catch (e) { /* noop */ } }
-  send('qmk:log', '$ qmk compile -kb kbmm/' + kb + ' -km ' + keymap + '\n');
+  send('qmk:log', '$ qmk compile -kb kbmm/' + kb + ' -km ' + keymap + (home !== info.qmkHome ? '   (' + home + ')' : '') + '\n');
   const jobs = String(Math.max(1, Math.min(8, os.cpus().length)));
-  const r = await runQmk(q, ['compile', '-kb', 'kbmm/' + kb, '-km', keymap, '-j', jobs], info.qmkHome, (t) => send('qmk:log', t));
+  // QMK CLI は、今いるフォルダが QMK のフォルダならそこを使う (qmk_home の設定は変えない)
+  const r = await runQmk(q, ['compile', '-kb', 'kbmm/' + kb, '-km', keymap, '-j', jobs], home, (t) => send('qmk:log', t));
   const out = outputs.find(exists);
   if (r.code !== 0 || !out) {
     const reasons = qmkErrors(r.out);

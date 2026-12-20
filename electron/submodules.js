@@ -46,10 +46,37 @@ function isEmptyDir(dir, depth) {
  * 中身がないもの。git clone で --recursive を付けなかった、取得が途中で止まった、などで起こる。
  * 足りないと "lib/lufa/LUFA/makefile: No such file or directory" でビルドが失敗する。
  */
-function missingSubmodules(home) {
+function missingSubmodules(home, only) {
   return listSubmodules(home)
-    .filter((s) => OPTIONAL_SUBMODULES.indexOf(s.path) < 0 && isEmptyDir(path.join(home, s.path)))
+    .filter((s) => (only ? only.indexOf(s.path) >= 0 : OPTIONAL_SUBMODULES.indexOf(s.path) < 0) && isEmptyDir(path.join(home, s.path)))
     .map((s) => s.path);
+}
+
+/**
+ * ビルドに使うサブモジュール。arch: 'avr' (Pro Micro など ATmega32U4) か 'arm' (RP2040 など)。
+ * AVR は LUFA (USB) と printf だけ。ARM は ChibiOS と RP2040 用の部品も使う (USB の定義に LUFA も使う)。
+ */
+function requiredSubmodules(home, arch) {
+  const need = arch === 'avr'
+    ? ['lib/lufa', 'lib/printf']
+    : ['lib/chibios', 'lib/chibios-contrib', 'lib/pico-sdk', 'lib/lufa', 'lib/printf'];
+  const listed = listSubmodules(home).map((s) => s.path);
+  return need.filter((p) => listed.indexOf(p) >= 0);
+}
+
+/** QMK のフォルダ (qmk_firmware や vial-qmk) か */
+function isQmkTree(dir) {
+  return !!dir && exists(path.join(dir, 'keyboards')) && exists(path.join(dir, 'quantum'));
+}
+
+/** Vial 用の QMK (vial-qmk) か */
+function isVialQmk(dir) {
+  return isQmkTree(dir) && exists(path.join(dir, 'quantum', 'vial.c'));
+}
+
+/** git で一部だけダウンロードした (履歴を省いた) フォルダか */
+function isShallow(dir) {
+  return exists(path.join(dir, '.git', 'shallow'));
 }
 
 /**
@@ -89,4 +116,7 @@ function moduleGitDir(home, name) {
   return dir.startsWith(path.resolve(base) + path.sep) ? dir : '';
 }
 
-module.exports = { OPTIONAL_SUBMODULES, listSubmodules, isEmptyDir, missingSubmodules, submoduleLogFilter, moduleGitDir };
+module.exports = {
+  OPTIONAL_SUBMODULES, listSubmodules, isEmptyDir, missingSubmodules, requiredSubmodules, isQmkTree, isVialQmk, isShallow,
+  submoduleLogFilter, moduleGitDir,
+};

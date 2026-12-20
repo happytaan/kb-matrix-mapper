@@ -51,13 +51,13 @@
 
 <main class="layout">
   <!-- ============================================================ 手順ガイド -->
+  <!-- 説明文は ⓘ (class="tip-i" の data-tip) にまとめ、カーソルを合わせると表示する -->
   <aside class="guide" id="guide">
     <!-- STEP 1 -->
     <section class="pane" data-step="1">
       <div class="pane-body">
         <p class="eyebrow">STEP 1 / 6</p>
-        <h2>マイコンを準備する</h2>
-        <p class="lead">キーボードのマイコンに、配線を調べるための小さなファームウェア <b>KBProbe</b> を書き込みます。QMK はまだ入っていなくて大丈夫です。</p>
+        <h2>マイコンを準備する <span class="tip-i" data-tip="キーボードのマイコンに、配線を調べるための小さなファームウェア「KBProbe」を書き込みます。&#10;QMK はまだ入っていなくて大丈夫です。"></span></h2>
 
         <h3>使っているマイコン</h3>
         <div class="mcu-cards" id="mcuCards">
@@ -67,12 +67,14 @@
           <button class="mcu" data-mcu="elitec"><b>Elite-C など</b><small>ATmega32U4 (DFU)</small></button>
         </div>
 
-        <button id="btnFlashProbe" class="btn primary big wide" data-icon="bolt">KBProbe を書き込む</button>
-        <p class="hint" id="probeHint"></p>
+        <div class="with-info">
+          <button id="btnFlashProbe" class="btn primary big wide" data-icon="bolt">KBProbe を書き込む</button>
+          <span class="tip-i" id="probeHint" data-tip=""></span>
+        </div>
 
-        <div class="callout">
-          <b>書き込み済みの場合</b>はそのまま「次へ」。<br>
-          実機がなくても <button class="link" id="btnDemo1">デモで試す</button> で全部の手順を体験できます。
+        <div class="quiet-row">
+          <button class="link" id="btnDemo1">実機なしでデモを試す</button>
+          <span class="tip-i" data-tip="KBProbe を書き込み済みの場合は、そのまま「次へ」に進みます。&#10;デモでは、仮想のキーボードで全部の手順を試せます。"></span>
         </div>
       </div>
       <div class="pane-foot">
@@ -85,8 +87,7 @@
     <section class="pane" data-step="2">
       <div class="pane-body">
         <p class="eyebrow">STEP 2 / 6</p>
-        <h2>キーボードを接続する</h2>
-        <p class="lead">KBProbe を書き込んだキーボードを USB で PC につなぎ、「接続」を押して一覧から選びます。一度選んだキーボードは、次からは挿すだけで自動接続されます。</p>
+        <h2>キーボードを接続する <span class="tip-i" data-tip="KBProbe を書き込んだキーボードを USB で PC につなぎ、「接続」を押して一覧から選びます。&#10;一度選んだキーボードは、次からは挿すだけで自動で接続されます。"></span></h2>
 
         <div id="serialUnsupported" class="msg err" hidden>
           このブラウザは Web Serial に対応していません。PC の Chrome / Edge で開くか、デスクトップ版を使ってください。
@@ -105,16 +106,10 @@
           <button id="btnDemo" class="btn ghost" data-icon="play">デモで試す</button>
         </div>
 
-        <details class="trouble">
-          <summary>うまくつながらないときは</summary>
-          <ul>
-            <li><b>Arduino IDE のシリアルモニタ</b>や、別のウィンドウで開いているこのアプリ (ブラウザ版とデスクトップ版の同時使用を含む) を閉じてください。</li>
-            <li>USB ケーブルが<b>充電専用</b>でないか確認してください。</li>
-            <li>「応答がありません」と出る場合は、KBProbe が書き込まれていません。<button class="link" data-goto="1">STEP 1</button> へ戻って書き込んでください。</li>
-            <li>一覧に「ブートローダー」と表示されるポートは書き込み待ちの状態です。数秒待ってから選び直してください。</li>
-            <li>Linux では <code>sudo usermod -aG dialout $USER</code> を実行して再ログインが必要です。</li>
-          </ul>
-        </details>
+        <div class="quiet-row">
+          <span class="muted">うまくつながらないとき</span>
+          <span class="tip-i" data-tip="・Arduino IDE のシリアルモニタや、別のウィンドウで開いているこのアプリ (ブラウザ版とデスクトップ版の同時使用を含む) を閉じてください。&#10;・USB ケーブルが充電専用でないか確認してください。&#10;・「応答がありません」と出る場合は、KBProbe が書き込まれていません。STEP 1 で書き込んでください。&#10;・一覧に「ブートローダー」と出るポートは書き込み待ちの状態です。数秒待ってから選び直してください。&#10;・Linux では「sudo usermod -aG dialout $USER」を実行して、ログインし直してください。"></span>
+        </div>
       </div>
       <div class="pane-foot">
         <button class="btn ghost prev" data-icon="chevL">戻る</button>
@@ -126,8 +121,7 @@
     <section class="pane" data-step="3">
       <div class="pane-body">
         <p class="eyebrow">STEP 3 / 6</p>
-        <h2>スイッチを 1 つずつ押す</h2>
-        <p class="lead"><b>左上のキーから順に</b>、キーボードのスイッチを 1 つずつ押してください。押したスイッチが画面に並び、どのピンにつながっているかが記録されます。</p>
+        <h2>スイッチを 1 つずつ押す <span class="tip-i" data-tip="左上のキーから順に、スイッチを 1 つずつ押します。押したスイッチが画面に並び、どのピンにつながっているかが記録されます。&#10;同じスイッチをもう一度押しても増えません (押したキーが光るので、確認に使えます)。"></span></h2>
 
         <div class="stats">
           <div class="stat"><b id="statKeys">0</b><span>キー</span></div>
@@ -137,17 +131,18 @@
 
         <div id="lastEvent" class="last-event"><span class="muted">押したスイッチがここに表示されます</span></div>
 
-        <ul class="tips">
-          <li><kbd>Enter</kbd> か <button class="link" id="btnNewRow">次の行へ</button> で、次のキーは下の行の左端に並びます。</li>
-          <li>空いている場所をクリックすると、次のキーを置く場所 (<span class="next-chip">次</span>) が変わります。</li>
-          <li>同じスイッチをもう一度押しても増えません。押したキーが<span class="amber">光る</span>ので確認に使えます。</li>
-          <li>配列を先に読み込む場合: <button class="link" id="btnImportKle2">KLE を読み込む</button> → 点線のキーを選んでからスイッチを押すと割り当てられます。</li>
-        </ul>
-        <label class="switch"><input type="checkbox" id="optAutoAdd" checked><i></i> 新しいスイッチを自動で追加する</label>
+        <div class="row-btns tight">
+          <button id="btnNewRow" class="btn small" data-icon="newline">次の行へ <kbd>Enter</kbd></button>
+          <button id="btnImportKle2" class="btn small ghost" data-icon="upload">配列を読み込む</button>
+          <span class="tip-i" data-tip="・「次の行へ」(Enter) を押すと、次のキーは下の行の左端に並びます。&#10;・配列の空いている場所をクリックすると、次のキーを置く場所 (「次」の枠) が変わります。&#10;・配列を先に読み込む場合: KLE / VIA の JSON を読み込み、点線のキーを選んでからスイッチを押すと割り当てられます。"></span>
+        </div>
+        <div class="with-info">
+          <label class="switch"><input type="checkbox" id="optAutoAdd" checked><i></i> 新しいスイッチを自動で追加</label>
+          <span class="tip-i" data-tip="オフにすると、新しいキーは増やさず、選んだ点線のキーにだけ割り当てます。"></span>
+        </div>
 
         <div id="demoPanel" class="demo" hidden>
-          <h3>デモ: 仮想キーボード (4×12)</h3>
-          <p class="hint">マスを押すと、実機のスイッチを押したのと同じ信号が届きます。</p>
+          <h3>デモ: 仮想キーボード (4×12) <span class="tip-i" data-tip="マスを押すと、実機のスイッチを押したのと同じ信号が届きます。"></span></h3>
           <div id="demoGrid"></div>
           <label class="switch small"><input type="checkbox" id="optDemoNoDiode"><i></i> ダイオードなしの配線にする</label>
         </div>
@@ -162,18 +157,17 @@
     <section class="pane" data-step="4">
       <div class="pane-body">
         <p class="eyebrow">STEP 4 / 6</p>
-        <h2>配列を整える</h2>
-        <p class="lead">マウスでキーを実際の位置・大きさに合わせます。VIA / Vial の画面にこの通りに表示されます。</p>
+        <h2>配列を整える <span class="tip-i" data-tip="マウスでキーを実際の位置・大きさに合わせます。VIA / Vial の画面に、この通りに表示されます。"></span></h2>
 
-        <div class="howto">
-          <div><kbd>クリック</kbd><span>キーを選択</span></div>
-          <div><kbd>Shift</kbd>+<kbd>クリック</kbd> / <kbd>ドラッグ</kbd><span>複数選択</span></div>
-          <div><kbd>ドラッグ</kbd><span>移動 (0.25u 単位、<kbd>Alt</kbd> で細かく)</span></div>
-          <div><kbd>←↑↓→</kbd><span>0.25u ずつ移動 (<kbd>Shift</kbd> で 1u)</span></div>
-          <div><kbd>Delete</kbd><span>削除</span></div>
-          <div><kbd>Ctrl</kbd>+<kbd>Z</kbd><span>元に戻す</span></div>
+        <div class="op-grid">
+          <div><span data-icon="pointer"></span>ドラッグで移動</div>
+          <div><span data-icon="width"></span>幅・縦 2u・回転は下のバー</div>
+          <div><span data-icon="key"></span>数値は右の「キー」</div>
         </div>
-        <p class="hint">上のツールバーで <b>幅</b> (Shift や Space など)、<b>縦 2u</b> (テンキーの Enter など)、<b>回転</b> を変えられます。数値で細かく指定するときは右の「キー」タブを使います。</p>
+        <div class="quiet-row">
+          <span class="muted">操作方法</span>
+          <span class="tip-i" data-tip="・クリック: キーを選択&#10;・Shift+クリック / 空いている所からドラッグ: 複数選択&#10;・ドラッグ: 移動 (0.25u 単位、Alt を押しながらで細かく)&#10;・矢印キー: 0.25u ずつ移動 (Shift を押しながらで 1u)&#10;・Delete: 削除 / Ctrl+Z: 元に戻す / Ctrl+D: 複製&#10;・下のツールバーで、幅 (Shift や Space など)、縦 2u (テンキーの Enter など)、回転を変えられます。"></span>
+        </div>
 
         <div class="mini-matrix" id="miniMatrix"></div>
       </div>
@@ -187,18 +181,20 @@
     <section class="pane" data-step="5">
       <div class="pane-body">
         <p class="eyebrow">STEP 5 / 6</p>
-        <h2>キーコードを決める</h2>
-        <p class="lead">各キーが何を入力するかを決めます。VIA / Vial なら後からいつでも変えられるので、ざっくりで大丈夫です。</p>
+        <h2>キーコードを決める <span class="tip-i" data-tip="各キーが何を入力するかを決めます。VIA / Vial なら後からいつでも変えられるので、ざっくりで大丈夫です。"></span></h2>
 
-        <label class="switch big"><input type="checkbox" id="optLearn"><i></i> PC のキーボードで入力する</label>
-        <p class="hint">オンにすると、選んだキーに <b>PC のキーボードで押したキー</b> が設定され、自動で次のキーへ進みます。</p>
+        <div class="with-info">
+          <label class="switch big"><input type="checkbox" id="optLearn"><i></i> PC のキーボードで入力する</label>
+          <span class="tip-i" data-tip="オンにすると、選んだキーに「PC のキーボードで押したキー」が設定され、自動で次のキーへ進みます。"></span>
+        </div>
 
         <div class="progress-line"><div><i id="kcBar"></i></div><span id="kcCount">0 / 0</span></div>
 
-        <h3>PC のキーボードにないキー</h3>
-        <div class="kc-palette" id="kcPalette"></div>
-        <div class="row-btns">
+        <h3>キーコード一覧 <span class="tip-i" data-tip="キーを選んでから押すと設定されます。複数のキーを選ぶと、まとめて設定します。&#10;種類はドロップダウンで切り替えます。"></span></h3>
+        <div id="kcPalette" class="kc-inline"></div>
+        <div class="with-info">
           <button id="btnGuessKc" class="btn small" data-icon="wand">KLE の刻印から推測</button>
+          <span class="tip-i" data-tip="KLE の配列を読み込んだときに、キーの刻印 (文字) からキーコードを推測して設定します。"></span>
         </div>
       </div>
       <div class="pane-foot">
@@ -211,8 +207,7 @@
     <section class="pane" data-step="6">
       <div class="pane-body">
         <p class="eyebrow">STEP 6 / 6</p>
-        <h2>書き出し・書き込み</h2>
-        <p class="lead">キーボードの名前などを入れて、VIA / Vial 用のファイルを書き出します。QMK ファームウェアをキーボードに書き込むこともできます。</p>
+        <h2>書き出し・書き込み <span class="tip-i" data-tip="キーボードの名前などを入れて、VIA / Vial 用のファイルを書き出します。QMK ファームウェアをキーボードに書き込むこともできます。"></span></h2>
 
         <div class="form">
           <label>キーボード名 <input id="metaName"></label>
@@ -221,13 +216,13 @@
             <label>メンテナ <input id="metaMaintainer" placeholder="GitHub ID など"></label>
           </div>
           <div class="two">
-            <label>Vendor ID <input id="metaVid" placeholder="0xFEED"></label>
+            <label><span>Vendor ID <span class="tip-i" data-tip="USB の ID です。VIA / Vial はこの番号でキーボードを見分けます。自分用なら、そのままで大丈夫です。"></span></span><input id="metaVid" placeholder="0xFEED"></label>
             <label>Product ID <input id="metaPid" placeholder="0x0001"></label>
           </div>
           <label>マイコン / ブートローダー <select id="metaTarget"></select></label>
         </div>
 
-        <h3>1. ファイルを書き出す</h3>
+        <h3>1. ファイルを書き出す <span class="tip-i" data-tip="「QMK 一式」の ZIP には、keyboard.json、keymap、via.json、vial.json など、ビルドに使うファイルがすべて入っています。"></span></h3>
         <div class="export-grid">
           <button data-export="via" class="tile"><b>VIA</b><small>via.json</small></button>
           <button data-export="vial" class="tile"><b>Vial</b><small>vial.json</small></button>
@@ -239,14 +234,9 @@
           <button data-export="kle" class="link">KLE JSON</button>
         </div>
 
-        <h3>2. ファームウェアを書き込む</h3>
+        <h3>2. ファームウェアを書き込む <span class="tip-i" data-tip="書き込んだら、VIA は usevia.app の Design タブで via.json を読み込みます。Vial はアプリを起動するだけで認識されます。"></span></h3>
         <div id="qmkBox" class="qmk-box"></div>
         <button id="btnFlashFile" class="btn wide" data-icon="upload">ファイル (.hex / .uf2) を選んで書き込む</button>
-
-        <div class="callout ok-callout">
-          書き込んだら、<b>VIA</b> は <a href="https://usevia.app" target="_blank" rel="noopener">usevia.app</a> の Design タブで via.json を読み込みます。
-          <b>Vial</b> はアプリを起動するだけで認識されます。
-        </div>
       </div>
       <div class="pane-foot">
         <button class="btn ghost prev" data-icon="chevL">戻る</button>
@@ -279,7 +269,7 @@
       </div>
       <div class="tb-group">
         <button id="btnZoomOut" class="tb" title="縮小" data-icon="zoomOut"></button>
-        <span id="zoomLabel" class="zoom">100%</span>
+        <button id="btnZoomFit" class="tb zoom" title="キーボード全体を画面に合わせる"><span id="zoomLabel">100%</span></button>
         <button id="btnZoomIn" class="tb" title="拡大" data-icon="zoomIn"></button>
       </div>
     </div>
@@ -293,18 +283,29 @@
   <!-- ============================================================ インスペクタ -->
   <aside class="inspector">
     <div class="tabs" role="tablist">
-      <button class="tab" data-tab="key" data-icon="key">キー</button>
-      <button class="tab" data-tab="matrix" data-icon="grid">マトリクス</button>
-      <button class="tab" data-tab="pins" data-icon="pin">ピン</button>
-      <button class="tab" data-tab="log" data-icon="log">ログ</button>
+      <button class="tab" data-tab="km" data-icon="key">キー・マトリクス</button>
+      <button class="tab" data-tab="pl" data-icon="pin">ピン・ログ</button>
     </div>
-    <div class="tab-body" data-tab="key"><div id="props"></div></div>
-    <div class="tab-body" data-tab="matrix"><div id="matrixInfo"></div></div>
-    <div class="tab-body" data-tab="pins">
-      <p class="hint">誤って反応するピンはチェックを外すと無視します。</p>
-      <div id="pinList"></div>
+    <div class="tab-body split" data-tab="km">
+      <section class="split-sec" id="secKey">
+        <h5 class="sec-head"><span data-icon="key"></span>キー</h5>
+        <div class="sec-body"><div id="props"></div></div>
+      </section>
+      <section class="split-sec grow" id="secMatrix">
+        <h5 class="sec-head"><span data-icon="grid"></span>マトリクス <span class="tip-i" id="matrixTip" data-tip="スイッチを押すと、行ピン・列ピン・ダイオードの向きを自動で判定します。&#10;行・列の番号は、ピンが反応した順に付けています。"></span></h5>
+        <div class="sec-body"><div id="matrixInfo"></div></div>
+      </section>
     </div>
-    <div class="tab-body" data-tab="log"><pre id="log"></pre></div>
+    <div class="tab-body split" data-tab="pl">
+      <section class="split-sec">
+        <h5 class="sec-head"><span data-icon="pin"></span>ピン <span class="tip-i" data-tip="誤って反応するピンは、チェックを外すと無視します。&#10;押しているスイッチのピンは光ります。"></span></h5>
+        <div class="sec-body"><div id="pinList"></div></div>
+      </section>
+      <section class="split-sec grow">
+        <h5 class="sec-head"><span data-icon="log"></span>ログ <button class="link sec-act" id="btnClearLog">クリア</button></h5>
+        <div class="sec-body"><pre id="log"></pre></div>
+      </section>
+    </div>
   </aside>
 </main>
 
@@ -380,7 +381,8 @@
 </div>
 
 <div id="toast" hidden></div>
-<datalist id="kcList"></datalist>
+<div id="tip" role="tooltip" hidden></div>
+<div id="kcPop" class="kc-pop" hidden></div>
 
 <script src="js/icons.js"></script>
 <script src="js/keycodes.js"></script>
