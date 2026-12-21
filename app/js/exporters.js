@@ -189,23 +189,37 @@
     return lines.map(function (l) { return '        ' + l.join(', '); }).join(',\n');
   }
 
-  function keymapC(prep) {
-    const args = layoutArgs(prep.keys, function (k) { return kcName(k.kc); });
+  /**
+   * keymap.c。extra: 2 枚目以降のレイヤー [{"行,列": キーコード}] (VIA の JSON から作るとき、元のキーボードから読んだもの)。
+   * 無いキーは KC_TRNS (下のレイヤーと同じ)
+   */
+  function keymapC(prep, inf, extra) {
+    const layers = [function (k) { return kcName(k.kc); }];
+    (extra || []).forEach(function (l) {
+      layers.push(function (k) { return kcName(l[inf.pos[k.id].join(',')] || 'KC_TRNS'); });
+    });
+    const body = layers.map(function (fn, i) {
+      return '    [' + i + '] = LAYOUT(\n' + layoutArgs(prep.keys, fn) + '\n    )';
+    }).join(',\n');
     return '// Copyright ' + new Date().getFullYear() + '\n// SPDX-License-Identifier: GPL-2.0-or-later\n\n' +
       '#include QMK_KEYBOARD_H\n\n' +
-      'const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {\n' +
-      '    [0] = LAYOUT(\n' + args + '\n    )\n};\n';
+      'const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {\n' + body + '\n};\n';
   }
+
+  /** レイヤーの数 (VIA / Vial で使える数。既定は 4) */
+  function layerCount(project) { return 1 + ((project && project.extraLayers) || []).length; }
 
   function vialConfigH(project, inf, prep) {
     const uid = (project.meta.vialUid || []).map(function (b) { return '0x' + b.toString(16).toUpperCase().padStart(2, '0'); });
     const a = inf.pos[prep.keys[0].id];
     const b = inf.pos[(prep.keys[1] || prep.keys[0]).id];
+    const n = layerCount(project);
     return '#pragma once\n\n' +
       '#define VIAL_KEYBOARD_UID {' + uid.join(', ') + '}\n\n' +
       '// Vial のロック解除に使うキー (この 2 つを同時に押す)\n' +
       '#define VIAL_UNLOCK_COMBO_ROWS { ' + a[0] + ', ' + b[0] + ' }\n' +
-      '#define VIAL_UNLOCK_COMBO_COLS { ' + a[1] + ', ' + b[1] + ' }\n';
+      '#define VIAL_UNLOCK_COMBO_COLS { ' + a[1] + ', ' + b[1] + ' }\n' +
+      (n > 4 ? '\n// 元のキーボードのレイヤーの数\n#define DYNAMIC_KEYMAP_LAYER_COUNT ' + n + '\n' : '');
   }
 
   function readme(project, inf, prep) {
@@ -237,7 +251,7 @@
   function qmkFiles(project, inf, prep) {
     const t = TARGETS[project.meta.target] || TARGETS.promicro;
     const kb = folderName(project.meta.name);
-    const keymap = keymapC(prep);
+    const keymap = keymapC(prep, inf, project.extraLayers);
     const json = function (o) { return JSON.stringify(o, null, 4) + '\n'; };
     let vialRules = 'VIA_ENABLE = yes\nVIAL_ENABLE = yes\n';
     if (t.avr) {

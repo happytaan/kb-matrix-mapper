@@ -14,6 +14,11 @@
     <div class="brand-text"><b>KB Matrix Mapper</b><span id="appVersion" class="ver"></span></div>
   </div>
 
+  <div class="mode-switch" id="modeSwitch" role="tablist" aria-label="画面の切り替え">
+    <button data-mode="make" class="on" role="tab" aria-selected="true"><span data-icon="keyboard"></span>キーボードを作る</button>
+    <button data-mode="convert" role="tab" aria-selected="false"><span data-icon="layers"></span>VIA → Vial 変換</button>
+  </div>
+
   <nav class="stepper" id="stepper" aria-label="作業の手順">
     <button class="st" data-step="1"><span class="st-num">1</span><span class="st-lbl">準備</span></button>
     <i class="st-line"></i>
@@ -51,7 +56,7 @@
   </div>
 </header>
 
-<main class="layout">
+<main class="layout" id="mainLayout">
   <!-- ============================================================ 手順ガイド -->
   <!-- 説明文は ⓘ (class="tip-i" の data-tip) にまとめ、カーソルを合わせると表示する -->
   <aside class="guide" id="guide">
@@ -88,7 +93,7 @@
           <button class="alt-start" id="btnViaToVial">
             <span data-icon="layers"></span><b>VIA の JSON から Vial にする</b><small>VIA 用の JSON を読み込み、Vial を書き込む</small>
           </button>
-          <span class="tip-i" data-tip="VIA 用の JSON (via.json など) を読み込んで、Vial のファームウェアを作り、このキーボードに書き込みます。&#10;・このアプリで作ったキーボードなら、ピンとキーコードを覚えているので、そのまま書き込めます。&#10;・そうでなければ、KBProbe を書き込んで、各行・各列のスイッチを 1 回ずつ押してピンを調べます (残りのキーは自動で割り当てます)。"></span>
+          <span class="tip-i" data-tip="「VIA → Vial 変換」の画面を開きます (上の切り替えと同じ)。&#10;VIA 用の JSON (via.json など) と、ピンの配線 (このアプリで作ったときの記録 / QMK の定義 / 手で入力) から Vial のファームウェアを作り、キーボードに書き込みます。&#10;今 QMK (VIA) が入っているキーボードは、KBProbe を入れずにそのまま接続できます (今のキーマップを引き継げます)。"></span>
           <button class="alt-start" id="btnDemo1">
             <span data-icon="play"></span><b>実機なしでデモを試す</b><small>仮想のキーボードで全部の手順を試す</small>
           </button>
@@ -331,6 +336,22 @@
   </aside>
 </main>
 
+<!-- ============================================================ VIA → Vial 変換 (専用の画面) -->
+<!-- ピンやマトリクスを調べる機能はなく、VIA の JSON と配線とキーマップから Vial を作るだけ (convert.js) -->
+<main class="conv" id="convView" hidden>
+  <section class="conv-steps" id="convSteps"></section>
+  <section class="conv-preview">
+    <div class="cv-prev-head" id="convPrevHead"></div>
+    <div class="cv-board-wrap" id="convBoardWrap">
+      <svg id="convBoard" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div id="convEmpty" class="empty" hidden></div>
+    </div>
+    <div class="cv-pins" id="convPins"></div>
+  </section>
+  <input type="file" id="convViaInput" accept=".json,application/json" hidden>
+  <input type="file" id="convDefInput" accept=".json,.h,.mk,.c,application/json,text/plain" multiple hidden>
+</main>
+
 <!-- ============================================================ ようこそ -->
 <div id="welcome" class="overlay welcome" hidden>
   <div class="welcome-box">
@@ -382,6 +403,22 @@
   </div>
 </div>
 
+<!-- VIA / Vial 対応の QMK キーボードの選択 (デスクトップ版。ブラウザ版はブラウザの画面で選ぶ) -->
+<div id="hidModal" class="overlay" hidden>
+  <div class="modal-box small">
+    <div class="modal-head">
+      <h3>接続するキーボードを選択</h3>
+      <button id="hidClose" class="tb" title="閉じる" data-icon="x"></button>
+    </div>
+    <div id="hidList" class="port-list"></div>
+    <p class="hint">VIA / Vial に対応した QMK のキーボードを USB で接続してください。一覧は自動で更新されます。</p>
+    <div class="modal-foot">
+      <button id="hidCancel" class="btn">キャンセル</button>
+      <button id="hidOk" class="btn primary" disabled>接続</button>
+    </div>
+  </div>
+</div>
+
 <!-- ============================================================ 書き込み -->
 <div id="flashModal" class="overlay" hidden>
   <div class="modal-box flash-box">
@@ -412,9 +449,12 @@
 <script src="js/matrix.js"></script>
 <script src="js/zip.js"></script>
 <script src="js/exporters.js"></script>
+<script src="js/qmkcodes.js"></script>
+<script src="js/converter.js"></script>
 <script src="js/usbids.js"></script>
 <script src="js/serial.js"></script>
 <script src="js/flash.js"></script>
 <script src="js/app.js"></script>
+<script src="js/convert.js"></script>
 </body>
 </html>

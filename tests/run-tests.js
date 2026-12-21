@@ -10,6 +10,7 @@ const Ex = require(js('exporters.js'));
 const Zip = require(js('zip.js'));
 const Flash = require(js('flash.js'));
 const UsbIds = require(js('usbids.js'));
+const Conv = require(js('converter.js'));
 
 let passed = 0;
 function test(name, fn) {
@@ -549,6 +550,141 @@ test('マトリクス (VIA の番号): JSON の位置と合わないスイッチ
   const td = a.dirs; a.dirs = b.dirs; b.dirs = td;
   const inf = Matrix.infer(keys, { order: 'fixed' });
   assert.ok(inf.errors.length || inf.mismatchKeys.length);
+});
+
+// ---- VIA → Vial 変換 (探索なし)
+const LAYOUT6 = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2]].map((m, i) => ({ matrix: m, x: i % 3, y: Math.floor(i / 3) }));
+const VIA6 = { name: 'Six', vid: '0x4B42', pid: '0x1001', rows: 2, cols: 3,
+  keys: LAYOUT6.map((l) => ({ x: l.x, y: l.y, w: 1, h: 1, r: 0, rx: 0, ry: 0, m: l.matrix })) };
+
+test('変換: キーコードの番号を名前にする (新旧の QMK)', () => {
+  const d = (c, old) => Conv.decodeKeycode(c, old);
+  assert.strictEqual(d(0x0004), 'KC_A');
+  assert.strictEqual(d(0x0001), 'KC_TRNS');
+  assert.strictEqual(d(0x0104), 'LCTL(KC_A)');
+  assert.strictEqual(d(0x1204), 'RSFT(KC_A)');
+  assert.strictEqual(d(0x2304), 'MT(MOD_LCTL | MOD_LSFT, KC_A)');
+  assert.strictEqual(d(0x412C), 'LT(1, KC_SPC)');
+  assert.strictEqual(d(0x5221), 'MO(1)');
+  assert.strictEqual(d(0x52A2), 'OSM(MOD_LSFT)');
+  assert.strictEqual(d(0x7C00), 'QK_BOOT');
+  assert.strictEqual(d(0x00CD), 'MS_UP');
+  assert.strictEqual(d(0x5700), null, 'タップダンスは分からない扱い');
+  // 古い QMK (VIA プロトコル 11 以下)
+  assert.strictEqual(d(0x5101, true), 'MO(1)');
+  assert.strictEqual(d(0x5C00, true), 'QK_BOOT');
+  assert.strictEqual(d(0x00F4, true), 'MS_BTN1');
+  assert.strictEqual(d(0x6204, true), 'MT(MOD_LSFT, KC_A)');
+  assert.strictEqual(Conv.usesLegacyKeycodes(13, null), false);
+  assert.strictEqual(Conv.usesLegacyKeycodes(9, null), true);
+  assert.strictEqual(Conv.usesLegacyKeycodes(9, 6), false, 'Vial はプロトコル 6 から新しいキーコード');
+});
+
+test('変換: VIA で読んだキーマップ (バイト列) をレイヤーごとにする', () => {
+  const codes = [0x0029, 0x0014, 0x5221, 0x7C00, 0x0001, 0x5700, /* 2 枚目 */ 0x003A, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001];
+  const bytes = [];
+  codes.forEach((c) => bytes.push(c >> 8, c & 0xFF));
+  const r = Conv.parseKeymapBuffer(bytes, 2, 2, 3, false);
+  assert.deepStrictEqual(r.layers[0], { '0,0': 'KC_ESC', '0,1': 'KC_Q', '0,2': 'MO(1)', '1,0': 'QK_BOOT', '1,1': 'KC_TRNS', '1,2': 'KC_NO' });
+  assert.strictEqual(r.layers[1]['0,0'], 'KC_F1');
+  assert.strictEqual(r.unknown, 1);
+  assert.deepStrictEqual(r.unknownCodes, ['0x5700']);
+  assert.deepStrictEqual(Conv.findBootKey(r.layers), { layer: 0, pos: '1,0' });
+  assert.strictEqual(Conv.trimLayers([r.layers[0], r.layers[1], { '0,0': 'KC_TRNS' }]).length, 2);
+  const msg = Conv.viaMessage([Conv.VIA.GET_BUFFER, 0, 28, 28]);
+  assert.strictEqual(msg.length, 32);
+  assert.deepStrictEqual(Array.from(msg.slice(0, 5)), [0x12, 0, 28, 28, 0]);
+});
+
+test('変換: QMK の keyboard.json から配線を読む', () => {
+  const kb = { keyboard_name: 'Six', manufacturer: 'Me', usb: { vid: '0x4b42', pid: '0x1001' }, development_board: 'promicro',
+    diode_direction: 'COL2ROW', matrix_pins: { rows: ['D3', 'D2'], cols: ['D4', 'C6', 'D7'] }, layouts: { LAYOUT: { layout: LAYOUT6 } } };
+  const d = Conv.parseQmkDefinition([{ name: 'keyboard.json', text: JSON.stringify(kb) }]);
+  assert.deepStrictEqual(d.problems, []);
+  assert.deepStrictEqual(d.wiring, { target: 'promicro', rows: ['D3', 'D2'], cols: ['D4', 'C6', 'D7'], diode: 'COL2ROW' });
+  assert.deepStrictEqual([d.name, d.vid, d.pid], ['Six', '0x4B42', '0x1001']);
+  assert.deepStrictEqual(Conv.checkWiring(d.wiring, VIA6), []);
+  // RP2040 のボード
+  const rp = Conv.parseQmkDefinition([{ name: 'keyboard.json', text: JSON.stringify(Object.assign({}, kb, { development_board: 'promicro_rp2040', matrix_pins: { rows: ['GP1', 'GP2'], cols: ['GP3', 'GP4', 'GP5'] } })) }]);
+  assert.strictEqual(rp.wiring.target, 'rp2040');
+  assert.deepStrictEqual(Conv.checkWiring(rp.wiring, VIA6), []);
+});
+
+test('変換: 古い形式 (info.json + config.h + rules.mk) と対応していない配線', () => {
+  const files = [
+    { name: 'rules.mk', path: 'kb/rules.mk', text: 'MCU = atmega32u4\nBOOTLOADER = atmel-dfu # Elite-C\nVIA_ENABLE = yes\n' },
+    { name: 'config.h', path: 'kb/config.h', text: '#pragma once\n#define MATRIX_ROW_PINS { B4, \\\n B5 }\n#define MATRIX_COL_PINS { F4, F5, F6 } // cols\n#define DIODE_DIRECTION ROW2COL\n' },
+    { name: 'info.json', path: 'kb/info.json', text: JSON.stringify({ keyboard_name: 'Old', usb: { vid: '0xFEED', pid: '0x6060' }, layouts: { LAYOUT: { layout: LAYOUT6 } } }) },
+  ];
+  const d = Conv.parseQmkDefinition(files);
+  assert.deepStrictEqual(d.problems, []);
+  assert.deepStrictEqual(d.wiring, { target: 'elitec', rows: ['B4', 'B5'], cols: ['F4', 'F5', 'F6'], diode: 'ROW2COL' });
+  const split = Conv.parseQmkDefinition([{ name: 'keyboard.json', text: JSON.stringify({ processor: 'atmega32u4', bootloader: 'caterina', split: { enabled: true }, matrix_pins: { rows: ['D3'], cols: ['D4'] } }) }]);
+  assert.ok(split.problems.some((p) => p.includes('分割')));
+  const stm = Conv.parseQmkDefinition([{ name: 'keyboard.json', text: JSON.stringify({ processor: 'STM32F072', bootloader: 'stm32-dfu', matrix_pins: { rows: ['A1'], cols: ['A2'] } }) }]);
+  assert.ok(stm.problems.some((p) => p.includes('STM32F072')));
+});
+
+test('変換: 配線の確認', () => {
+  const ok = { target: 'promicro', rows: ['D3', 'D2'], cols: ['D4', 'C6', 'D7'], diode: 'COL2ROW' };
+  assert.deepStrictEqual(Conv.checkWiring(ok, VIA6), []);
+  assert.ok(Conv.checkWiring(Object.assign({}, ok, { rows: ['D3', 'GP2'] }), VIA6).some((p) => p.includes('GP2')));
+  assert.ok(Conv.checkWiring(Object.assign({}, ok, { cols: ['D4', 'D4', 'D7'] }), VIA6).some((p) => p.includes('2 回')));
+  assert.ok(Conv.checkWiring(Object.assign({}, ok, { cols: ['D4', 'C6'] }), VIA6).some((p) => p.includes('列 2')));
+  assert.ok(Conv.checkWiring(Object.assign({}, ok, { rows: ['D3', 'NO_PIN'] }), VIA6).some((p) => p.includes('NO_PIN')));
+  assert.deepStrictEqual(Conv.splitPins('d3, d2 gpio4 no_pin'), ['D3', 'D2', 'GP4', 'NO_PIN']);
+  assert.strictEqual(Conv.wiringNotes(Object.assign({}, ok, { rows: ['D3', 'D2', 'D1'] }), VIA6).length, 1);
+});
+
+test('変換: QMK の keymap.c を読む (レイヤー名・#define・自作キーコード)', () => {
+  const def = { layouts: { LAYOUT: { layout: LAYOUT6 } } };
+  const c = '#include QMK_KEYBOARD_H\n' +
+    'enum layers { _BASE, _FN };\n' +
+    'enum custom_keycodes { MY_KEY = SAFE_RANGE };\n' +
+    '#define SPC_FN LT(_FN, KC_SPC)\n' +
+    '/* コメント LAYOUT(x) */\n' +
+    'const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {\n' +
+    '  [_BASE] = LAYOUT(KC_ESC, KC_Q, MO(_FN),\n    SPC_FN, LCTL(KC_C), MY_KEY),\n' +
+    '  [_FN] = LAYOUT(QK_BOOT, _______, XXXXXXX, KC_BTN1, KC_VOLU, KC_F1)\n};\n';
+  const r = Conv.parseKeymapC(c, def);
+  assert.strictEqual(r.layers.length, 2);
+  assert.deepStrictEqual(r.layers[0], { '0,0': 'KC_ESC', '0,1': 'KC_Q', '0,2': 'MO(1)', '1,0': 'LT(1, KC_SPC)', '1,1': 'LCTL(KC_C)', '1,2': 'KC_NO' });
+  assert.strictEqual(r.unknown, 1);
+  assert.strictEqual(r.layers[1]['0,0'], 'QK_BOOT');
+  assert.strictEqual(r.layers[1]['0,1'], 'KC_TRNS');
+  assert.strictEqual(r.layers[1]['1,0'], 'MS_BTN1');
+  const j = Conv.parseKeymapJson({ layout: 'LAYOUT', layers: [['KC_A', 'KC_B', 'KC_C', 'KC_D', 'KC_E', 'FOO_BAR']] }, def);
+  assert.strictEqual(j.layers[0]['1,1'], 'KC_E');
+  assert.strictEqual(j.unknown, 1);
+});
+
+test('変換: VIA の JSON + 配線 + キーマップ → Vial 一式 (複数レイヤー)', () => {
+  const w = { target: 'rp2040', rows: ['GP1', 'GP2', 'NO_PIN'], cols: ['GP3', 'GP4', 'GP5'], diode: 'ROW2COL' };
+  const layers = [
+    { '0,0': 'KC_ESC', '0,1': 'KC_Q', '0,2': 'MO(1)', '1,0': 'KC_A', '1,1': 'KC_B', '1,2': 'KC_C' },
+    { '0,0': 'QK_BOOT', '0,1': 'KC_TRNS', '0,2': 'KC_TRNS', '1,0': 'KC_1', '1,1': 'KC_2', '1,2': 'KC_3' },
+  ];
+  const b = Conv.buildProject(VIA6, w, layers);
+  const prep = Ex.prepare(b.project, b.inf);
+  assert.deepStrictEqual(prep.problems, []);
+  const files = Ex.qmkFiles(b.project, b.inf, prep);
+  const get = (n) => files.find((f) => f.name.endsWith(n)).content;
+  const kb = JSON.parse(get('/keyboard.json'));
+  assert.deepStrictEqual(kb.matrix_pins, { rows: ['GP1', 'GP2', 'NO_PIN'], cols: ['GP3', 'GP4', 'GP5'] });
+  assert.strictEqual(kb.diode_direction, 'ROW2COL');
+  assert.strictEqual(kb.processor, 'RP2040');
+  assert.deepStrictEqual(kb.usb.vid, '0x4B42');
+  assert.deepStrictEqual(Ex.checkKeyboardJson(kb), []);
+  const km = get('/keymaps/vial/keymap.c');
+  assert.ok(/\[0\] = LAYOUT\(\s*KC_ESC, KC_Q, MO\(1\),\s*KC_A, KC_B, KC_C\s*\)/.test(km), km);
+  assert.ok(/\[1\] = LAYOUT\(\s*QK_BOOT, KC_TRNS, KC_TRNS,\s*KC_1, KC_2, KC_3\s*\)/.test(km), km);
+  const vial = JSON.parse(get('/keymaps/vial/vial.json'));
+  assert.deepStrictEqual(vial.matrix, { rows: 3, cols: 3 });
+  assert.deepStrictEqual(vial.layouts.keymap[0], ['0,0', '0,1', '0,2']);
+  assert.ok(!/DYNAMIC_KEYMAP_LAYER_COUNT/.test(get('/keymaps/vial/config.h')));
+  // 5 レイヤーなら数を書く
+  const b5 = Conv.buildProject(VIA6, w, [layers[0], layers[1], {}, {}, { '0,0': 'KC_A' }]);
+  assert.ok(/DYNAMIC_KEYMAP_LAYER_COUNT 5/.test(Ex.vialConfigH(b5.project, b5.inf, Ex.prepare(b5.project, b5.inf))));
 });
 
 test('ZIP: 作成したファイルを展開できる', () => {

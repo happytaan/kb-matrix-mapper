@@ -42,6 +42,7 @@
   let maxStep = 1;
   let savedState = stateKey();   // 最後に保存した (開いた) ときの内容。違えば「保存していない作業」がある
   let tab = 'km';               // 右のパネル: 'km' = キー・マトリクス, 'pl' = ピン・ログ
+  let mode = 'make';            // 'make' = キーボードを作る (6 つの手順), 'convert' = VIA → Vial 変換 (別の画面)
   let highlight = null;         // マトリクス表示で行 / 列にマウスを乗せたとき {kind, index}
   let flashBusy = false;
   let expectProbeUntil = 0;     // KBProbe を書き込んだ直後: 現れたボードに自動接続する
@@ -306,7 +307,9 @@
     $('#btnDisconnect').hidden = !device;
     $('#btnConnect').innerHTML = icon('plug') + (device ? '別のキーボードに接続' : '接続');
     $('#btnConnect').classList.toggle('primary', !device);
+    connListeners.forEach((fn) => { try { fn(); } catch (e) { /* noop */ } });
   }
+  const connListeners = [];
 
   // ---------------------------------------------------------------- USB デバイスの判別
   const VENDORS = {
@@ -1196,10 +1199,11 @@
 
   function initKeyboard() {
     document.addEventListener('keydown', (e) => {
-      if (!$('#portModal').hidden) return;
+      if (!$('#portModal').hidden || !$('#hidModal').hidden) return;
       if (!$('#modal').hidden) { if (e.key === 'Escape') closeModal(); return; }
       if (!$('#flashModal').hidden) { if (e.key === 'Escape') closeFlash(); return; }
       if (!$('#welcome').hidden) { if (e.key === 'Escape') closeWelcome(); return; }
+      if (mode === 'convert') return;
       if (isTyping(e)) return;
 
       if (learnMode) {
@@ -1515,11 +1519,6 @@
   // ---------------------------------------------------------------- VIA の JSON から Vial を作る
   let fileWantsVial = false;
 
-  function openViaFile() {
-    fileWantsVial = true;
-    openFile(true);
-  }
-
   /**
    * VIA の JSON を読み込む。行・列の番号は JSON のまま使い (fixed)、ピンは
    *  ・このアプリで作ったキーボード (同じ VID / PID) なら、覚えていたものを使う
@@ -1607,13 +1606,16 @@
       if (!f) return;
       const bytes = new Uint8Array(await f.arrayBuffer());
       const purpose = $('#fwInput').dataset.purpose || 'qmk';
-      flashFirmware({ name: f.name, bytes: bytes, purpose: purpose, boot: purpose === 'probe' ? currentBoard().boot : null });
+      flashFirmware({ name: f.name, bytes: bytes, purpose: purpose, boot: purpose === 'probe' ? currentBoard().boot : null,
+        target: $('#fwInput').dataset.target || undefined });
     });
   }
 
-  function pickFirmwareFile(purpose) {
+  /** target: 書き込み先 (省略時は今のプロジェクト。VIA → Vial 変換の画面からは、変換するキーボードのもの) */
+  function pickFirmwareFile(purpose, target) {
     const fi = $('#fwInput');
     fi.dataset.purpose = purpose;
+    fi.dataset.target = target || '';
     fi.value = '';
     fi.click();
   }
@@ -1857,18 +1859,24 @@
     '<br><span class="muted">リセットボタンがない Pro Micro は、RST と GND のピンをピンセットなどで素早く 2 回ショートします。QMK が入っていて QK_BOOT キーがあれば、それを押しても OK です。</span>';
   const BOOTSEL_HELP = '<b>BOOT (BOOTSEL) ボタンを押しながら、USB を挿し直してください。</b>' +
     '<br><span class="muted">QMK が入っている場合は、リセットを素早く 2 回押すか QK_BOOT キーでも切り替わります。PC に「RPI-RP2」というドライブが現れれば OK です。</span>';
+  let bootExtra = '';   // 書き込み中だけ: ブートローダーに入れる方法の補足 (VIA の JSON から変換するとき、今のキーマップの QK_BOOT の位置)
+  function resetHelp() { return RESET_HELP + bootExtra; }
+  function bootselHelp() { return BOOTSEL_HELP + bootExtra; }
 
   /**
    * ファームウェアを書き込む
-   * fw: { name, bytes, purpose: 'probe' | 'qmk', boot?: 'caterina' | 'uf2' | 'dfu', keymap?, keepOpen? }
+   * fw: { name, bytes, purpose: 'probe' | 'qmk', boot?: 'caterina' | 'uf2' | 'dfu', keymap?, keepOpen?, target?, bootHint? }
+   * target: 書き込み先 (省略時は今のプロジェクトの設定)。bootHint: ブートローダーに入れる方法の補足 (HTML)
    */
   async function flashFirmware(fw) {
     const j = newJob();
     flashBusy = true;
+    const target = fw.target || project.meta.target;
+    bootExtra = fw.bootHint ? '<br>' + fw.bootHint : '';
     if (!fw.keepOpen) W.open(fw.purpose === 'probe' ? 'KBProbe を書き込む' : 'ファームウェアを書き込む: ' + fw.name, ['boot', 'write', 'done']);
     W.t0 = Date.now();
     W.log('--- KB Matrix Mapper ' + $('#appVersion').textContent + (desktop ? ' (デスクトップ版)' : ' (ブラウザ版)') +
-      ' / 書き込み先: ' + project.meta.target + ' / ' + navigator.userAgent);
+      ' / 書き込み先: ' + target + ' / ' + navigator.userAgent);
     W.log('ファイル: ' + fw.name + ' (' + fw.bytes.length + ' バイト)');
     let det;
     try {
@@ -1877,7 +1885,7 @@
       W.fail(esc(e.message));
       return;
     }
-    let boot = fw.boot || (det.kind === 'uf2' ? 'uf2' : project.meta.target === 'elitec' ? 'dfu' : 'caterina');
+    let boot = fw.boot || (det.kind === 'uf2' ? 'uf2' : target === 'elitec' ? 'dfu' : 'caterina');
     if (det.kind === 'uf2' && boot !== 'uf2') {
       W.fail('.uf2 は RP2040 用のファイルです。ATmega32U4 (Pro Micro など) には .hex を使います。');
       return;
@@ -1978,7 +1986,7 @@
     check(j);
     const waitMsg = (late) => W.msg(
       (touched && !late ? 'キーボードを書き込みモード (ブートローダー) に切り替えています…<br><span class="muted">数秒たっても進まない場合は、</span>' : '') +
-      RESET_HELP + '<br>ブートローダーが見つかると、自動で書き込みが始まります。' +
+      resetHelp() + '<br>ブートローダーが見つかると、自動で書き込みが始まります。' +
       (late ? '<br><span class="muted">Windows で初めて書き込むときは、ドライバーの準備に時間がかかって書き込みモード (約 8 秒) に間に合わないことがあります。' +
         'その場合も、もう一度リセットを素早く 2 回押せば今度は間に合います。</span>' : ''));
     waitMsg(false);
@@ -2022,7 +2030,7 @@
           (target
             ? '「書き込み開始」を押すとポートの一覧が開き、キーボードが自動で<b>書き込みモード (ブートローダー)</b> に切り替わります。' +
               '<br>一覧に現れたポート (Arduino Leonardo、Pro Micro などの名前) を<b>すぐに</b>選んでください。'
-            : '「書き込み開始」を押してポートの一覧を開いてから、' + RESET_HELP + '<br>一覧に現れたポートを<b>すぐに</b>選んでください。') +
+            : '「書き込み開始」を押してポートの一覧を開いてから、' + resetHelp() + '<br>一覧に現れたポートを<b>すぐに</b>選んでください。') +
           '<br><span class="muted">書き込みモードは約 8 秒で終わります。間に合わなかったときは、もう一度「書き込み開始」を押します。</span>');
         const acts = [cancel];
         if (retried) acts.push({ label: 'すべてのポートから選ぶ', icon: 'usb', onClick: () => start(true) });
@@ -2045,7 +2053,7 @@
         if (j.cancelled) return;
         W.msg(t
           ? '書き込みモードに切り替えています… <b>一覧に現れたポートを選んでください。</b>'
-          : RESET_HELP + '<br><b>一覧に現れたポートを選んでください。</b>');
+          : resetHelp() + '<br><b>一覧に現れたポートを選んでください。</b>');
         const touching = t ? touchPort(j, t) : Promise.resolve(false);
         Promise.all([
           picking.then((p) => p, (e) => { W.ev('ポートが選ばれませんでした (' + e.name + ')'); return null; }),
@@ -2155,7 +2163,7 @@
     const touched = target ? await touchPort(j, target) : false;
     check(j);
     if (desktop) {
-      W.msg((touched ? '書き込みモードに切り替えています…<br><span class="muted">しばらく待っても進まない場合は、</span>' : '') + BOOTSEL_HELP +
+      W.msg((touched ? '書き込みモードに切り替えています…<br><span class="muted">しばらく待っても進まない場合は、</span>' : '') + bootselHelp() +
         '<br>ドライブが見つかると、自動で書き込みます。');
       W.actions([{ label: 'キャンセル', onClick: () => { j.cancel(); closeFlash(); } }]);
       j.hooks.push(() => desktop.cancelUf2());
@@ -2176,7 +2184,7 @@
     await new Promise((resolve, reject) => {
       j.hooks.push(() => reject(new Cancelled()));
       W.msg((touched ? 'ボードを書き込みモードに切り替えました。PC に「RPI-RP2」ドライブが現れるまで待ってください。<br><span class="muted">現れない場合は、</span>' : '') +
-        BOOTSEL_HELP + '<br>ドライブが現れたら、下のボタンで書き込みます。');
+        bootselHelp() + '<br>ドライブが現れたら、下のボタンで書き込みます。');
       const acts = [{ label: 'キャンセル', ghost: true, onClick: () => { j.cancel(); closeFlash(); } }];
       acts.push({
         label: 'ダウンロードして手動でコピー', icon: 'download', onClick: () => {
@@ -2314,9 +2322,15 @@
   async function buildAndFlash() {
     const prep = prepareExport();
     if (!prep) return;
-    const files = Ex.qmkFiles(project, inference, prep).map((f) => ({ name: f.name, content: f.content }));
-    const kb = Ex.folderName(project.meta.name);
-    const keymap = qmkKeymap;
+    buildAndFlashWith({ project: project, inf: inference, prep: prep, keymap: qmkKeymap });
+  }
+
+  /** ctx: { project, inf, prep, keymap, bootHint? } (VIA の JSON から変換するときは、変換画面のプロジェクトを渡す) */
+  async function buildAndFlashWith(ctx) {
+    const files = Ex.qmkFiles(ctx.project, ctx.inf, ctx.prep).map((f) => ({ name: f.name, content: f.content }));
+    const kb = Ex.folderName(ctx.project.meta.name);
+    const keymap = ctx.keymap;
+    const t = Ex.TARGETS[ctx.project.meta.target] || Ex.TARGETS.promicro;
     const j = newJob();
     flashBusy = true;
     W.open('QMK ファームウェアをビルドして書き込む', ['build', 'boot', 'write', 'done']);
@@ -2336,7 +2350,7 @@
     W.closable(false);
     let r;
     try {
-      r = await desktop.qmkBuild({ kb: kb, keymap: keymap, files: files, arch: currentArch() });
+      r = await desktop.qmkBuild({ kb: kb, keymap: keymap, files: files, arch: t.avr ? 'avr' : 'arm' });
     } catch (e) {
       r = { ok: false, error: e.message };
     }
@@ -2355,7 +2369,8 @@
     }
     W.step('build', 'done');
     W.log('→ ' + r.path);
-    flashFirmware({ name: r.name, bytes: new Uint8Array(r.data), purpose: 'qmk', keymap: keymap, keepOpen: true });
+    flashFirmware({ name: r.name, bytes: new Uint8Array(r.data), purpose: 'qmk', keymap: keymap, keepOpen: true,
+      target: ctx.project.meta.target, bootHint: ctx.bootHint });
   }
 
   // ---------------------------------------------------------------- デスクトップ版: ポート選択
@@ -2734,8 +2749,9 @@
     }));
     $('#btnFlashProbe').addEventListener('click', flashProbe);
     $('#btnDemo1').addEventListener('click', () => { connectDemo(); goStep(3); });
-    $('#btnViaToVial').addEventListener('click', openViaFile);
-    $('#btnViaVial').addEventListener('click', () => { $('#fileMenu').hidden = true; openViaFile(); });
+    // VIA の JSON から Vial: 専用の変換画面へ (JSON を選ぶ画面も開く)
+    $('#btnViaToVial').addEventListener('click', () => setMode('convert', { pick: true }));
+    $('#btnViaVial').addEventListener('click', () => setMode('convert', { pick: true }));
 
     // STEP 2
     $('#btnConnect').addEventListener('click', () => connectSerial());
@@ -2812,6 +2828,7 @@
     $('#btnSave').addEventListener('click', () => { $('#fileMenu').hidden = true; saveProject(); });
     $('#btnImportKle').addEventListener('click', () => { $('#fileMenu').hidden = true; openFile(); });
     $('#btnOpenPrev').addEventListener('click', () => { $('#fileMenu').hidden = true; openPrev(); });
+    $$('#modeSwitch [data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
     $('#btnResume').addEventListener('click', openPrev);
 
     // モーダル
@@ -2856,6 +2873,43 @@
       if (!findBoard(Ex.hex4(m.vid), Ex.hex4(m.pid), inf.rows.length, inf.cols.length)) rememberBoard(stored, inf);
     } catch (e) { /* 覚えられない (ピン未確定など) */ }
   }
+
+  // ---------------------------------------------------------------- 画面の切り替え (キーボードを作る / VIA → Vial 変換)
+  function setMode(m, opts) {
+    mode = m === 'convert' ? 'convert' : 'make';
+    const conv = mode === 'convert';
+    document.body.classList.toggle('mode-convert', conv);
+    $$('#modeSwitch [data-mode]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.mode === mode);
+      b.setAttribute('aria-selected', String(b.dataset.mode === mode));
+    });
+    $('#stepper').hidden = conv;
+    $('#mainLayout').hidden = conv;
+    $('#convView').hidden = !conv;
+    $('#fileMenu').hidden = true;
+    if (conv) { if (window.Convert) window.Convert.show(opts || {}); }
+    else refresh();
+  }
+
+  /** 変換画面 (convert.js) から使う機能 */
+  window.KBMMApp = {
+    $: $, $$: $$, esc: esc, icon: icon, info: info, toast: toast, ls: ls, desktop: desktop, download: download, hexId: hexId,
+    svgEl: svgEl, gradient: gradient, U: U,
+    get device() { return device; },
+    connectProbe: () => connectSerial(),
+    disconnectProbe: () => (device ? device.close() : null),
+    onConn: (fn) => connListeners.push(fn),
+    buildAndFlash: (ctx) => buildAndFlashWith(ctx),
+    pickFirmwareFile: (target) => pickFirmwareFile('qmk', target),
+    /** KBProbe のボードが接続されていれば { mcu } */
+    probe: () => (device && device.ready && device.kind === 'serial' ? { mcu: project.mcu || '' } : null),
+    isFlashing: () => flashBusy,
+    boardsFor: (vid, pid) => ls.get(BOARDS_KEY, []).filter((x) => x.vid === vid && x.pid === pid),
+    rememberBoard: (p, inf) => rememberBoard(p, inf),
+    openViaInEditor: (obj) => { setMode('make'); importVia(obj, true); },
+    setMode: setMode,
+    get mode() { return mode; },
+  };
 
   // ---------------------------------------------------------------- 閉じるとき
   // 保存していない作業があれば警告する。

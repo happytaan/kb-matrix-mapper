@@ -24,6 +24,16 @@ contextBridge.exposeInMainWorld('kbmmDesktop', {
   onSerialLog(cb) {
     ipcRenderer.on('serial:log', (event, text) => cb(text));
   },
+  /** navigator.hid.requestDevice() のときに呼ばれる。devices: [{deviceId, name, vendorId, productId, serialNumber}] */
+  onHidDevices(cb) {
+    ipcRenderer.on('hid:devices', (event, list) => cb(list));
+  },
+  /** HID デバイスを選ぶ。空文字ならキャンセル */
+  chooseHid(deviceId) {
+    ipcRenderer.send('hid:choose', deviceId || '');
+  },
+  /** qmk_firmware / vial-qmk から VID / PID が合うキーボードの定義を探す。結果: { ok, list: [{kb, label, files, keymap, own}], error } */
+  findQmkDefinitions: (vid, pid) => ipcRenderer.invoke('qmk:find-defs', { vid: vid, pid: pid }),
   /** プロジェクトを保存する (保存ダイアログ)。結果: { saved, path } */
   saveFile: (name, content) => ipcRenderer.invoke('file:save', { name: name, content: content }),
   /** 閉じるときの確認で「保存する」が選ばれた。then: 'close' | 'reload' */

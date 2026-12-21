@@ -11,6 +11,7 @@ const path = require('path');
 const REPO_URL = 'https://github.com/happytaan/kb-matrix-mapper';
 const ROOT = path.join(__dirname, '..');
 const UsbIds = require(path.join(ROOT, 'app', 'js', 'usbids.js'));
+const { findDefinitions } = require('./qmkdefs');
 const {
   listSubmodules, isEmptyDir, missingSubmodules, requiredSubmodules, isQmkTree, isVialQmk, isShallow, submoduleLogFilter, moduleGitDir,
 } = require('./submodules');
@@ -24,6 +25,8 @@ let pendingAuto = null;     // { callback, timer }
 let autoCancelled = false;
 let listMode = null;        // ポート一覧の取得中: { list }
 let lastAutoList = '';
+let pendingHidCallback = null;   // navigator.hid.requestDevice() の選択待ち
+let hidList = [];
 let unloadReason = null;    // 'close' | 'reload' (保存の確認で使う)
 let lastSaveDir = null;     // プロジェクトを最後に保存したフォルダ
 
@@ -139,7 +142,27 @@ function createWindow() {
     send('serial:ports', lastPortList);
   });
 
-  const allowed = new Set(['serial', 'clipboard-sanitized-write', 'fileSystem']);
+  // navigator.hid.requestDevice() (VIA 対応の QMK キーボードの接続): 一覧を画面に渡して選んでもらう
+  const hidInfo = (d) => ({ deviceId: d.deviceId, name: d.name || '', vendorId: d.vendorId, productId: d.productId, serialNumber: d.serialNumber || '' });
+  ses.on('select-hid-device', (event, details, callback) => {
+    event.preventDefault();
+    if (pendingHidCallback) pendingHidCallback('');
+    pendingHidCallback = callback;
+    hidList = (details.deviceList || []).map(hidInfo);
+    send('hid:devices', hidList);
+  });
+  ses.on('hid-device-added', (event, details) => {
+    if (!pendingHidCallback || !details.device) return;
+    hidList = hidList.filter((d) => d.deviceId !== details.device.deviceId).concat([hidInfo(details.device)]);
+    send('hid:devices', hidList);
+  });
+  ses.on('hid-device-removed', (event, details) => {
+    if (!pendingHidCallback || !details.device) return;
+    hidList = hidList.filter((d) => d.deviceId !== details.device.deviceId);
+    send('hid:devices', hidList);
+  });
+
+  const allowed = new Set(['serial', 'hid', 'clipboard-sanitized-write', 'fileSystem']);
   ses.setPermissionCheckHandler((wc, permission) => allowed.has(permission));
   ses.setPermissionRequestHandler((wc, permission, cb) => cb(allowed.has(permission)));
   // シリアルポートの使用許可。この画面 (アプリ同梱の file://) にだけ許可する。
@@ -147,7 +170,7 @@ function createWindow() {
   //   (Windows では選んだポートの情報に VID/PID が含まれないため、以前は判定に失敗していた)。
   //   どのポートに自動接続するかは画面側で KBProbe と通信できたボードだけに絞っている。
   ses.setDevicePermissionHandler((details) =>
-    details.deviceType === 'serial' && String(details.origin || '').startsWith('file://'));
+    (details.deviceType === 'serial' || details.deviceType === 'hid') && String(details.origin || '').startsWith('file://'));
 
   // 外部リンクは既定のブラウザで開く
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -199,6 +222,29 @@ ipcMain.handle('file:save', async (event, { name, content }) => {
   fs.writeFileSync(r.filePath, String(content));
   lastSaveDir = path.dirname(r.filePath);
   return { saved: true, path: r.filePath };
+});
+
+ipcMain.on('hid:choose', (event, deviceId) => {
+  if (!pendingHidCallback) return;
+  const chosen = hidList.find((d) => d.deviceId === deviceId);
+  pendingHidCallback(chosen ? chosen.deviceId : '');
+  pendingHidCallback = null;
+});
+
+// VIA の JSON から Vial を作るとき: qmk_firmware / vial-qmk から VID / PID が合うキーボードの定義を探す
+ipcMain.handle('qmk:find-defs', async (event, { vid, pid }) => {
+  const info = await qmkInfo({});
+  if (!info.found && !fs.existsSync(path.join(os.homedir(), 'vial-qmk'))) return { ok: false, error: 'QMK CLI が見つかりません', list: [] };
+  const homes = [];
+  if (info.qmkHome) homes.push({ home: info.qmkHome, label: info.vial ? 'vial-qmk' : 'qmk_firmware' });
+  const vh = info.vialHome || (fs.existsSync(path.join(os.homedir(), 'vial-qmk', 'keyboards')) ? path.join(os.homedir(), 'vial-qmk') : '');
+  if (vh && vh !== info.qmkHome) homes.push({ home: vh, label: 'vial-qmk' });
+  if (!homes.length) return { ok: false, error: 'qmk_firmware の場所が分かりません ("qmk setup" を実行してください)', list: [] };
+  try {
+    return { ok: true, homes: homes.map((h) => h.home), list: await findDefinitions(homes, vid, pid) };
+  } catch (e) {
+    return { ok: false, error: e.message, list: [] };
+  }
 });
 
 ipcMain.on('serial:choose', (event, portId) => {
