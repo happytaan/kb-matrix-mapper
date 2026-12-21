@@ -1,7 +1,7 @@
 /* KB Matrix Mapper – デスクトップ版 (Electron) のメインプロセス */
 'use strict';
 
-const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, dialog, shell } = require('electron');
 const { spawn } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const fs = require('fs');
@@ -24,6 +24,8 @@ let pendingAuto = null;     // { callback, timer }
 let autoCancelled = false;
 let listMode = null;        // ポート一覧の取得中: { list }
 let lastAutoList = '';
+let unloadReason = null;    // 'close' | 'reload' (保存の確認で使う)
+let lastSaveDir = null;     // プロジェクトを最後に保存したフォルダ
 
 function portInfo(p) {
   return {
@@ -156,9 +158,48 @@ function createWindow() {
     if (!url.startsWith('file:')) { e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); }
   });
 
+  // 閉じる / 再読み込みの前: 保存していない作業があれば確認する (画面側の beforeunload が知らせてくる)
+  win.on('close', () => {
+    unloadReason = 'close';
+    ses.flushStorageData();   // 自動保存 (localStorage) を確実にディスクへ書く
+  });
+  win.webContents.on('will-prevent-unload', (event) => {
+    const reload = unloadReason === 'reload';
+    unloadReason = null;
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      title: 'KB Matrix Mapper',
+      message: '保存していない作業があります',
+      detail: 'キーの配置・ピン・キーコードの変更を、まだプロジェクトのファイル (.kbmm.json) に保存していません。\n' +
+        (reload ? '再読み込み' : '閉じる') + '前に保存しますか？\n\n' +
+        '保存しなくても、次に開いたときに「ファイル → 前回の作業を開く」で戻せます。',
+      buttons: ['保存する', reload ? '保存せずに再読み込み' : '保存せずに閉じる', 'キャンセル'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    });
+    if (choice === 1) { event.preventDefault(); return; }          // そのまま閉じる
+    if (choice === 0) send('app:save-request', reload ? 'reload' : 'close');
+    // キャンセル: 何もしない (閉じない)
+  });
+
   win.loadFile(path.join(ROOT, 'app', 'index.html'));
   win.on('closed', () => { win = null; });
 }
+
+// プロジェクトの保存 (保存できたかどうかを画面に返す)
+ipcMain.handle('file:save', async (event, { name, content }) => {
+  const safe = path.basename(String(name || 'keyboard.kbmm.json'));
+  const r = await dialog.showSaveDialog(win, {
+    title: 'プロジェクトを保存',
+    defaultPath: path.join(lastSaveDir || app.getPath('documents'), safe),
+    filters: [{ name: 'KB Matrix Mapper プロジェクト', extensions: ['json'] }],
+  });
+  if (r.canceled || !r.filePath) return { saved: false };
+  fs.writeFileSync(r.filePath, String(content));
+  lastSaveDir = path.dirname(r.filePath);
+  return { saved: true, path: r.filePath };
+});
 
 ipcMain.on('serial:choose', (event, portId) => {
   if (!pendingPortCallback) return;
@@ -620,7 +661,7 @@ function buildMenu() {
     {
       label: '表示',
       submenu: [
-        { role: 'reload', label: '再読み込み' },
+        { label: '再読み込み', accelerator: 'CmdOrCtrl+R', click: () => { if (win) { unloadReason = 'reload'; win.webContents.reload(); } } },
         { role: 'toggleDevTools', label: '開発者ツール' },
         { type: 'separator' },
         { role: 'resetZoom', label: '実際のサイズ' },

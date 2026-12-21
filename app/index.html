@@ -36,8 +36,10 @@
         <button id="btnNew" data-icon="file">新規プロジェクト</button>
         <button id="btnOpen" data-icon="folder">プロジェクトを開く…</button>
         <button id="btnSave" data-icon="save">プロジェクトを保存 <kbd>Ctrl+S</kbd></button>
+        <button id="btnOpenPrev" data-icon="history">前回の作業を開く</button>
         <hr>
         <button id="btnImportKle" data-icon="upload">配列を読み込む (KLE / VIA の JSON)…</button>
+        <button id="btnViaVial" data-icon="layers">VIA の JSON から Vial を作る…</button>
         <button data-export="kle" data-icon="download">配列を KLE 形式で書き出す</button>
         <hr>
         <a id="lnkRepo" target="_blank" rel="noopener" data-icon="github">GitHub (最新版・使い方)</a>
@@ -58,6 +60,7 @@
       <div class="pane-body">
         <p class="eyebrow">STEP 1 / 6</p>
         <h2>マイコンを準備する <span class="tip-i" data-tip="キーボードのマイコンに、配線を調べるための小さなファームウェア「KBProbe」を書き込みます。&#10;QMK はまだ入っていなくて大丈夫です。"></span></h2>
+        <div class="via-note-wrap" data-via-note hidden></div>
 
         <h3>使っているマイコン</h3>
         <div class="mcu-cards" id="mcuCards">
@@ -73,8 +76,23 @@
         </div>
 
         <div class="quiet-row">
-          <button class="link" id="btnDemo1">実機なしでデモを試す</button>
-          <span class="tip-i" data-tip="KBProbe を書き込み済みの場合は、そのまま「次へ」に進みます。&#10;デモでは、仮想のキーボードで全部の手順を試せます。"></span>
+          <span class="muted">書き込み済みなら、そのまま「次へ」</span>
+        </div>
+
+        <h3>ほかの始め方</h3>
+        <div class="alt-starts">
+          <button class="alt-start" id="btnResume" hidden>
+            <span data-icon="history"></span><b>前回の作業の続きから</b><small></small>
+          </button>
+          <span class="tip-i" data-tip="前回アプリを閉じたときの作業内容を開きます (ファイル → 前回の作業を開く と同じ)。&#10;アプリは開くたびに、新しい作業として STEP 1 から始まります。"></span>
+          <button class="alt-start" id="btnViaToVial">
+            <span data-icon="layers"></span><b>VIA の JSON から Vial にする</b><small>VIA 用の JSON を読み込み、Vial を書き込む</small>
+          </button>
+          <span class="tip-i" data-tip="VIA 用の JSON (via.json など) を読み込んで、Vial のファームウェアを作り、このキーボードに書き込みます。&#10;・このアプリで作ったキーボードなら、ピンとキーコードを覚えているので、そのまま書き込めます。&#10;・そうでなければ、KBProbe を書き込んで、各行・各列のスイッチを 1 回ずつ押してピンを調べます (残りのキーは自動で割り当てます)。"></span>
+          <button class="alt-start" id="btnDemo1">
+            <span data-icon="play"></span><b>実機なしでデモを試す</b><small>仮想のキーボードで全部の手順を試す</small>
+          </button>
+          <span class="tip-i" data-tip="仮想のキーボード (4×12) で、全部の手順を試せます。"></span>
         </div>
       </div>
       <div class="pane-foot">
@@ -88,6 +106,7 @@
       <div class="pane-body">
         <p class="eyebrow">STEP 2 / 6</p>
         <h2>キーボードを接続する <span class="tip-i" data-tip="KBProbe を書き込んだキーボードを USB で PC につなぎ、「接続」を押して一覧から選びます。&#10;一度選んだキーボードは、次からは挿すだけで自動で接続されます。"></span></h2>
+        <div class="via-note-wrap" data-via-note hidden></div>
 
         <div id="serialUnsupported" class="msg err" hidden>
           このブラウザは Web Serial に対応していません。PC の Chrome / Edge で開くか、デスクトップ版を使ってください。
@@ -122,6 +141,7 @@
       <div class="pane-body">
         <p class="eyebrow">STEP 3 / 6</p>
         <h2>スイッチを 1 つずつ押す <span class="tip-i" data-tip="左上のキーから順に、スイッチを 1 つずつ押します。押したスイッチが画面に並び、どのピンにつながっているかが記録されます。&#10;同じスイッチをもう一度押しても増えません (押したキーが光るので、確認に使えます)。"></span></h2>
+        <div class="via-note-wrap" data-via-note hidden></div>
 
         <div class="stats">
           <div class="stat"><b id="statKeys">0</b><span>キー</span></div>
@@ -131,12 +151,12 @@
 
         <div id="lastEvent" class="last-event"><span class="muted">押したスイッチがここに表示されます</span></div>
 
-        <div class="row-btns tight">
+        <div class="row-btns tight" data-free-only>
           <button id="btnNewRow" class="btn small" data-icon="newline">次の行へ <kbd>Enter</kbd></button>
           <button id="btnImportKle2" class="btn small ghost" data-icon="upload">配列を読み込む</button>
           <span class="tip-i" data-tip="・「次の行へ」(Enter) を押すと、次のキーは下の行の左端に並びます。&#10;・配列の空いている場所をクリックすると、次のキーを置く場所 (「次」の枠) が変わります。&#10;・配列を先に読み込む場合: KLE / VIA の JSON を読み込み、点線のキーを選んでからスイッチを押すと割り当てられます。"></span>
         </div>
-        <div class="with-info">
+        <div class="with-info" data-free-only>
           <label class="switch"><input type="checkbox" id="optAutoAdd" checked><i></i> 新しいスイッチを自動で追加</label>
           <span class="tip-i" data-tip="オフにすると、新しいキーは増やさず、選んだ点線のキーにだけ割り当てます。"></span>
         </div>
@@ -182,6 +202,7 @@
       <div class="pane-body">
         <p class="eyebrow">STEP 5 / 6</p>
         <h2>キーコードを決める <span class="tip-i" data-tip="各キーが何を入力するかを決めます。VIA / Vial なら後からいつでも変えられるので、ざっくりで大丈夫です。"></span></h2>
+        <div class="via-note-wrap" data-via-note hidden></div>
 
         <div class="with-info">
           <label class="switch big"><input type="checkbox" id="optLearn"><i></i> PC のキーボードで入力する</label>
@@ -208,6 +229,7 @@
       <div class="pane-body">
         <p class="eyebrow">STEP 6 / 6</p>
         <h2>書き出し・書き込み <span class="tip-i" data-tip="キーボードの名前などを入れて、VIA / Vial 用のファイルを書き出します。QMK ファームウェアをキーボードに書き込むこともできます。"></span></h2>
+        <div class="via-note-wrap" data-via-note hidden></div>
 
         <div class="form">
           <label>キーボード名 <input id="metaName"></label>

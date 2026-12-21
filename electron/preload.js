@@ -24,6 +24,12 @@ contextBridge.exposeInMainWorld('kbmmDesktop', {
   onSerialLog(cb) {
     ipcRenderer.on('serial:log', (event, text) => cb(text));
   },
+  /** プロジェクトを保存する (保存ダイアログ)。結果: { saved, path } */
+  saveFile: (name, content) => ipcRenderer.invoke('file:save', { name: name, content: content }),
+  /** 閉じるときの確認で「保存する」が選ばれた。then: 'close' | 'reload' */
+  onSaveRequest(cb) {
+    ipcRenderer.on('app:save-request', (event, then) => cb(then));
+  },
   openFirmwareFolder: () => ipcRenderer.invoke('app:open-firmware'),
   info: () => ipcRenderer.invoke('app:info'),
 

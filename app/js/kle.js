@@ -73,10 +73,13 @@
       }
       row.forEach(function (item) {
         if (typeof item === 'string') {
-          keys.push({ x: rnd(cur.x), y: rnd(cur.y), w: cur.w, h: cur.h, r: cur.r, rx: cur.rx, ry: cur.ry, label: item });
+          const key = { x: rnd(cur.x), y: rnd(cur.y), w: cur.w, h: cur.h, r: cur.r, rx: cur.rx, ry: cur.ry, label: item };
+          if (cur.d) key.decal = true;
+          keys.push(key);
           cur.x += cur.w;
-          cur.w = 1; cur.h = 1;
+          cur.w = 1; cur.h = 1; cur.d = false;
         } else if (item && typeof item === 'object') {
+          if (item.d) cur.d = true;     // 飾り (キーではない)。次の 1 つだけ
           if (item.r != null) cur.r = item.r;
           if (item.rx != null) { cur.rx = cluster.x = item.rx; cur.x = cluster.x; cur.y = cluster.y; }
           if (item.ry != null) { cur.ry = cluster.y = item.ry; cur.x = cluster.x; cur.y = cluster.y; }
@@ -132,7 +135,51 @@
     return data;
   }
 
-  const api = { sortKeys: sortKeys, serialize: serialize, deserialize: deserialize, parseLenient: parseLenient };
+  /** VIA の JSON の定義か (配列の各キーに "行,列" が書かれている) */
+  function isVia(obj) {
+    return !!(obj && typeof obj === 'object' && !Array.isArray(obj) && obj.matrix && obj.layouts && Array.isArray(obj.layouts.keymap));
+  }
+
+  /**
+   * VIA の JSON → キーボード名・USB ID・マトリクスの大きさと、行・列の番号付きのキー。
+   *   刻印の 1 番目が "行,列"、4 番目が "選択肢のグループ,選択肢" (レイアウトの選択肢)、10 番目が "e" ならロータリーエンコーダー。
+   *   選択肢は既定 (0) のものだけを使う。飾り (d) とエンコーダーは使わない。
+   */
+  function parseVia(obj) {
+    if (!isVia(obj)) throw new Error('VIA の JSON ではありません (matrix と layouts.keymap がありません)');
+    const rows = +obj.matrix.rows, cols = +obj.matrix.cols;
+    if (!(rows > 0 && cols > 0)) throw new Error('matrix の rows / cols が正しくありません');
+    const parsed = deserialize(obj.layouts.keymap);
+    const skipped = { options: 0, decals: 0, encoders: 0, noPos: 0, outside: 0 };
+    const keys = [];
+    const seen = {};
+    parsed.keys.forEach(function (k) {
+      if (k.decal) { skipped.decals++; return; }
+      const legends = String(k.label || '').split('\n');
+      if ((legends[9] || '').trim() === 'e') { skipped.encoders++; return; }
+      const m = /^\s*(\d+)\s*,\s*(\d+)\s*$/.exec(legends[0] || '');
+      if (!m) { skipped.noPos++; return; }
+      const opt = /^\s*(\d+)\s*,\s*(\d+)\s*$/.exec(legends[3] || '');
+      if (opt && +opt[2] !== 0) { skipped.options++; return; }
+      const r = +m[1], c = +m[2];
+      if (r >= rows || c >= cols) { skipped.outside++; return; }
+      if (seen[r + ',' + c]) { skipped.options++; return; }   // 同じ位置のキーは 1 つだけ
+      seen[r + ',' + c] = true;
+      keys.push({ x: k.x, y: k.y, w: k.w, h: k.h, r: k.r, rx: k.rx, ry: k.ry, m: [r, c] });
+    });
+    const hex = function (v) {
+      const n = typeof v === 'number' ? v : parseInt(String(v || '').trim(), 16);
+      return isFinite(n) && n >= 0 && n <= 0xFFFF ? '0x' + n.toString(16).toUpperCase().padStart(4, '0') : '';
+    };
+    return {
+      name: typeof obj.name === 'string' ? obj.name : '',
+      vid: hex(obj.vendorId), pid: hex(obj.productId),
+      rows: rows, cols: cols, keys: keys, skipped: skipped,
+      hasOptions: !!(obj.layouts.labels && obj.layouts.labels.length),
+    };
+  }
+
+  const api = { sortKeys: sortKeys, serialize: serialize, deserialize: deserialize, parseLenient: parseLenient, isVia: isVia, parseVia: parseVia };
   root.KLE = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -42,6 +42,7 @@
    *   pin      : マイコンのピンの並び順
    *   position : キーの位置 (行は上から、列は左から)
    *   manual   : opts.manualRows / opts.manualCols の順 (含まれないピンは反応した順で後ろに)
+   *   fixed    : キーの key.m = [行, 列] (VIA の JSON から読み込んだ位置) に合わせる。infer() の中で決める
    */
   function sortPins(list, keys, rank, opts, kind) {
     const order = opts.order || 'detect';
@@ -68,12 +69,32 @@
     list.sort(byRank);
   }
 
+  /**
+   * fixed 用: 色 side のピンを「行」としたときに、キーの位置 (key.m) と矛盾する数。
+   * 同じピンが別の行番号 (列番号) のキーに使われていたら矛盾。
+   */
+  function mConflicts(comp, side, color) {
+    const rowOf = new Map(), colOf = new Map();
+    let bad = 0;
+    comp.keys.forEach(function (k) {
+      if (!k.m) return;
+      const rp = color.get(k.pins[0]) === side ? k.pins[0] : k.pins[1];
+      const cp = rp === k.pins[0] ? k.pins[1] : k.pins[0];
+      if (rowOf.has(rp) && rowOf.get(rp) !== k.m[0]) bad++; else rowOf.set(rp, k.m[0]);
+      if (colOf.has(cp) && colOf.get(cp) !== k.m[1]) bad++; else colOf.set(cp, k.m[1]);
+    });
+    return bad;
+  }
+
   function infer(keys, opts) {
     opts = opts || {};
     const res = {
       mode: 'empty', rows: [], cols: [], diode: 'COL2ROW', pos: {}, rowOfPin: {}, colOfPin: {},
       hasDiodes: null, errors: [], warnings: [], reversedKeys: [],
+      unsure: [],        // fixed: 行か列かがまだ決まらないピン (仮に決めている)
+      mismatchKeys: [],  // fixed: 配線が key.m の位置と合わないキー
     };
+    const fixed = opts.order === 'fixed';
     const assigned = keys.filter(function (k) { return k.pins; });
     if (!assigned.length) return res;
 
@@ -163,12 +184,31 @@
       dirComps.forEach(function (c) { nOut += sideCount(c, c.outSide); nIn += sideCount(c, 1 - c.outSide); });
       rowsAreOut = nOut <= nIn;
     }
-    if (opts.swap) rowsAreOut = !rowsAreOut;
+    if (opts.swap && !fixed) rowsAreOut = !rowsAreOut;
+
+    // ---- fixed: キーの位置 (key.m) と矛盾しない向きを選ぶ。
+    //   同じピンを使うキーが 2 つあれば、行が同じか列が同じかで向きが決まる。
+    //   決まらない部分 (キーが 1 つだけなど) は、決まった部分のダイオードの向きから決める
+    if (fixed) {
+      let vOut = 0, vIn = 0;
+      comps.forEach(function (comp) {
+        const b0 = mConflicts(comp, 0, color), b1 = mConflicts(comp, 1, color);
+        comp.mSide = b0 === b1 ? null : (b0 < b1 ? 0 : 1);
+        if (comp.mSide !== null && comp.outSide !== null) { if (comp.outSide === comp.mSide) vOut++; else vIn++; }
+      });
+      if (vOut || vIn) rowsAreOut = vOut >= vIn;
+      comps.forEach(function (comp) {
+        if (comp.mSide !== null) { comp.rowSide = comp.mSide; return; }
+        if (comp.outSide !== null && (vOut || vIn)) { comp.rowSide = rowsAreOut ? comp.outSide : 1 - comp.outSide; return; }
+        comp.unsure = true;
+      });
+    }
 
     const rowPins = [], colPins = [];
     comps.forEach(function (comp) {
       let rowSide;
-      if (comp.outSide !== null) rowSide = rowsAreOut ? comp.outSide : 1 - comp.outSide;
+      if (comp.rowSide != null) rowSide = comp.rowSide;
+      else if (comp.outSide !== null) rowSide = rowsAreOut ? comp.outSide : 1 - comp.outSide;
       else {
         const n0 = sideCount(comp, 0), n1 = sideCount(comp, 1);
         if (n0 !== n1) rowSide = n0 < n1 ? 0 : 1;
@@ -176,25 +216,67 @@
           const first = comp.pins.slice().sort(function (a, b) { return rank.get(a) - rank.get(b); })[0];
           rowSide = color.get(first);
         }
-        if (opts.swap) rowSide = 1 - rowSide;
+        if (opts.swap && !fixed) rowSide = 1 - rowSide;
       }
-      comp.pins.forEach(function (p) { (color.get(p) === rowSide ? rowPins : colPins).push(p); });
+      comp.pins.forEach(function (p) {
+        (color.get(p) === rowSide ? rowPins : colPins).push(p);
+        if (comp.unsure) res.unsure.push(p);
+      });
     });
 
-    sortPins(rowPins, mat, rank, opts, 'rows');
-    sortPins(colPins, mat, rank, opts, 'cols');
-
     res.mode = 'matrix';
-    res.rows = rowPins;
-    res.cols = colPins;
-    rowPins.forEach(function (p, i) { res.rowOfPin[p] = i; });
-    colPins.forEach(function (p, i) { res.colOfPin[p] = i; });
+    if (fixed) {
+      // 行 / 列の番号は key.m のまま。まだ分からない番号は null (書き出せない)
+      const isRow = new Set(rowPins);
+      const rowIdx = new Map(), colIdx = new Map();
+      let maxR = -1, maxC = -1;
+      keys.forEach(function (k) { if (k.m) { maxR = Math.max(maxR, k.m[0]); maxC = Math.max(maxC, k.m[1]); } });
+      mat.slice().sort(function (a, b) { return detectOrder(a) - detectOrder(b); }).forEach(function (k) {
+        if (!k.m) return;
+        const rp = isRow.has(k.pins[0]) ? k.pins[0] : k.pins[1];
+        const cp = rp === k.pins[0] ? k.pins[1] : k.pins[0];
+        if (!rowIdx.has(rp)) rowIdx.set(rp, k.m[0]);
+        if (!colIdx.has(cp)) colIdx.set(cp, k.m[1]);
+      });
+      const place = function (list, idx, max, label) {
+        const out = [];
+        for (let i = 0; i <= max; i++) out.push(null);
+        const rest = [];
+        list.forEach(function (p) {
+          if (!idx.has(p)) { rest.push(p); return; }
+          const i = idx.get(p);
+          if (out[i] != null) {
+            res.errors.push('VIA の JSON では同じ' + label + ' ' + i + ' なのに、別のピンにつながっているスイッチがあります。' +
+              '押したスイッチが違うかもしれません (元に戻す: Ctrl+Z)。');
+            rest.push(p);
+            return;
+          }
+          out[i] = p;
+        });
+        sortPins(rest, mat, rank, { order: 'detect' }, label === '行' ? 'rows' : 'cols');
+        return out.concat(rest);
+      };
+      res.rows = place(rowPins, rowIdx, maxR, '行');
+      res.cols = place(colPins, colIdx, maxC, '列');
+    } else {
+      sortPins(rowPins, mat, rank, opts, 'rows');
+      sortPins(colPins, mat, rank, opts, 'cols');
+      res.rows = rowPins;
+      res.cols = colPins;
+    }
+    res.rows.forEach(function (p, i) { if (p != null) res.rowOfPin[p] = i; });
+    res.cols.forEach(function (p, i) { if (p != null) res.colOfPin[p] = i; });
     mat.forEach(function (k) {
       const r = k.pins[0] in res.rowOfPin ? k.pins[0] : k.pins[1];
       const c = r === k.pins[0] ? k.pins[1] : k.pins[0];
       res.pos[k.id] = [res.rowOfPin[r], res.colOfPin[c]];
+      if (fixed && k.m && (k.m[0] !== res.pos[k.id][0] || k.m[1] !== res.pos[k.id][1])) res.mismatchKeys.push(k.id);
       delete k._driven;
     });
+    if (res.mismatchKeys.length) {
+      res.warnings.push('VIA の JSON の位置と配線が合わないキーが ' + res.mismatchKeys.length + ' 個あります (赤枠)。' +
+        'そのキーの割り当てを解除して、もう一度押してください。');
+    }
 
     if (withDiode && !noDiode) {
       res.hasDiodes = true;

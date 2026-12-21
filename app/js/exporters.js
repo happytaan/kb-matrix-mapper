@@ -29,6 +29,18 @@
     const problems = [], notes = [];
     if (inf.errors.length) problems.push.apply(problems, inf.errors);
     if (inf.mode === 'empty') problems.push('スイッチがまだ 1 つも割り当てられていません。');
+    // VIA の JSON の番号を使うとき: キーがある行 / 列のピンが全部分かっていること (キーの無い行 / 列は NO_PIN になる)
+    if (project.meta && project.meta.order === 'fixed' && inf.mode === 'matrix') {
+      const miss = function (list, at) {
+        const out = [];
+        list.forEach(function (p, i) { if (p == null && project.keys.some(function (k) { return k.m && k.m[at] === i; })) out.push(i); });
+        return out;
+      };
+      const mr = miss(inf.rows, 0), mc = miss(inf.cols, 1);
+      if (mr.length) problems.push('行 ' + mr.join(', ') + ' のピンがまだ分かりません。その行のキーのスイッチを押してください (使わないキーなら削除してください)。');
+      if (mc.length) problems.push('列 ' + mc.join(', ') + ' のピンがまだ分かりません。その列のキーのスイッチを押してください (使わないキーなら削除してください)。');
+      if (inf.unsure && inf.unsure.length) problems.push('どのピンが行でどのピンが列か、まだ決まっていません。同じ行か同じ列のキーをもう 1 つ押してください。');
+    }
     const keys = KLE.sortKeys(project.keys.filter(function (k) { return k.pins && inf.pos[k.id]; }));
     const unassigned = project.keys.filter(function (k) { return !k.pins; }).length;
     if (unassigned) notes.push('スイッチ未割り当てのキー ' + unassigned + ' 個は書き出しから除外しました。');

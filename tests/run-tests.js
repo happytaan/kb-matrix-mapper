@@ -448,6 +448,109 @@ test('QMK の部品: ダウンロード中のログ (進み具合と QMK MSYS �
   }
 });
 
+// ---- VIA の JSON から作る (行 / 列の番号は JSON のまま)
+test('VIA: 読み込み (飾り・選択式レイアウト・エンコーダーを除く)', () => {
+  const via = {
+    name: 'Via Board', vendorId: '0x4b42', productId: 4097,
+    matrix: { rows: 2, cols: 3 },
+    layouts: { labels: [['Right', 'A', 'B']], keymap: [
+      [{ d: true }, 'deco', '0,0', '0,1', '0,2\n\n\n0,0', '0,2\n\n\n0,1'],
+      [{ w: 2 }, '1,0', '1,2', '9,9', '1,1\n\n\n\n\n\n\n\n\ne', 'x'],
+    ] },
+  };
+  assert.ok(KLE.isVia(via));
+  assert.ok(!KLE.isVia({ layouts: { keymap: [] } }));
+  const v = KLE.parseVia(via);
+  assert.strictEqual(v.name, 'Via Board');
+  assert.strictEqual(v.vid, '0x4B42');
+  assert.strictEqual(v.pid, '0x1001');
+  assert.deepStrictEqual([v.rows, v.cols], [2, 3]);
+  assert.deepStrictEqual(v.keys.map((k) => k.m.join(',')), ['0,0', '0,1', '0,2', '1,0', '1,2']);
+  assert.strictEqual(v.keys[0].x, 1, '飾りの次のキーは普通に置かれる');
+  assert.strictEqual(v.keys[3].w, 2);
+  assert.strictEqual(v.skipped.decals, 1);
+  assert.strictEqual(v.skipped.options, 1);
+  assert.strictEqual(v.skipped.encoders, 1);
+  assert.strictEqual(v.skipped.outside, 1);
+  assert.strictEqual(v.skipped.noPos, 1);
+  assert.ok(v.hasOptions);
+});
+
+// grid() のキーに VIA の位置 (m) を付ける。JSON の行 / 列の番号は配線の順番と関係なくてよい
+function fixedGrid(opts) {
+  const keys = grid(opts);
+  keys.forEach((k) => { k.m = [2 - k.want[0], (k.want[1] + 1) % 4]; });
+  return keys;
+}
+
+test('マトリクス (VIA の番号): 押した順に関係なく JSON の行 / 列になる', () => {
+  [{}, { row2col: true }].forEach((o) => {
+    const keys = fixedGrid(o).reverse();
+    keys.forEach((k, i) => { k.id = i + 1; });
+    const inf = Matrix.infer(keys, { order: 'fixed' });
+    assert.deepStrictEqual(inf.errors, []);
+    assert.deepStrictEqual(inf.rows, [12, 11, 10]);
+    assert.deepStrictEqual(inf.cols, [3, 0, 1, 2]);
+    assert.strictEqual(inf.diode, o.row2col ? 'ROW2COL' : 'COL2ROW');
+    assert.deepStrictEqual(inf.unsure, []);
+    assert.deepStrictEqual(inf.mismatchKeys, []);
+    keys.forEach((k) => assert.deepStrictEqual(inf.pos[k.id], k.m));
+  });
+});
+
+test('マトリクス (VIA の番号): 列より行が多くても JSON に合わせる', () => {
+  // 普通はピンが少ない側を行にするが、JSON が 4 行 × 3 列なら 4 本の側が行
+  const keys = grid();
+  keys.forEach((k) => { k.m = [k.want[1], k.want[0]]; });
+  const inf = Matrix.infer(keys, { order: 'fixed' });
+  assert.deepStrictEqual(inf.errors, []);
+  assert.deepStrictEqual(inf.rows, [0, 1, 2, 3]);
+  assert.deepStrictEqual(inf.cols, [10, 11, 12]);
+  assert.strictEqual(inf.diode, 'ROW2COL');
+  keys.forEach((k) => assert.deepStrictEqual(inf.pos[k.id], k.m));
+});
+
+test('マトリクス (VIA の番号): まだ押していない行は null、向きが決まらないピンは unsure', () => {
+  const all = fixedGrid();
+  // JSON の行 1 (= 行ピン 11) を押していない
+  const keys = all.filter((k) => k.m[0] !== 1);
+  let inf = Matrix.infer(keys, { order: 'fixed' });
+  assert.deepStrictEqual(inf.errors, []);
+  assert.deepStrictEqual(inf.rows, [12, null, 10]);
+  assert.deepStrictEqual(inf.unsure, []);
+  // 書き出し: その行にキーがあるので書き出せない
+  const p = project(all.map((k) => (k.m[0] === 1 ? Object.assign({}, k, { pins: null, dirs: {} }) : k)));
+  p.meta.order = 'fixed';
+  let prep = Ex.prepare(p, inf);
+  assert.ok(prep.problems.some((s) => s.includes('行 1')), prep.problems.join('\n'));
+  // その行のキーを削除すれば書き出せる (ピンは NO_PIN)
+  p.keys = keys;
+  prep = Ex.prepare(p, inf);
+  assert.deepStrictEqual(prep.problems, []);
+  const kb = Ex.keyboardJson(p, inf, prep);
+  assert.deepStrictEqual(kb.matrix_pins.rows, ['P12', 'NO_PIN', 'P10']);
+
+  // キーを 1 つしか押していない: どちらが行か決まらない
+  inf = Matrix.infer([all[0]], { order: 'fixed' });
+  assert.deepStrictEqual(inf.unsure.sort(), [0, 10]);
+  p.keys = [all[0]];
+  assert.ok(Ex.prepare(p, inf).problems.some((s) => s.includes('まだ決まっていません')));
+  // 別の部分で向きが決まれば、ダイオードの向きから決まる
+  inf = Matrix.infer([all[0], all[5], all[6]], { order: 'fixed' });
+  assert.deepStrictEqual(inf.unsure, []);
+  [all[0], all[5], all[6]].forEach((k) => assert.deepStrictEqual(inf.pos[k.id], k.m));
+});
+
+test('マトリクス (VIA の番号): JSON の位置と合わないスイッチ', () => {
+  const keys = fixedGrid();
+  // 2 つのキーのスイッチを取り違えた
+  const a = keys[1], b = keys[6];
+  const t = a.pins; a.pins = b.pins; b.pins = t;
+  const td = a.dirs; a.dirs = b.dirs; b.dirs = td;
+  const inf = Matrix.infer(keys, { order: 'fixed' });
+  assert.ok(inf.errors.length || inf.mismatchKeys.length);
+});
+
 test('ZIP: 作成したファイルを展開できる', () => {
   const fs = require('fs');
   const os = require('os');

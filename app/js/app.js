@@ -20,7 +20,13 @@
   };
 
   // ---------------------------------------------------------------- 状態
-  let project = loadStored() || newProject();
+  // 起動するたびに新しいプロジェクトで STEP 1 (接続) から始める。
+  // 前回の作業 (自動保存) は「前回の作業」として取っておき、ファイル → 前回の作業を開く で戻せる
+  const PREV_KEY = 'kbmm.prev.v1';
+  const stored = loadStored();
+  if (stored && stored.keys.length) ls.set(PREV_KEY, { project: stored, step: ls.get('kbmm.step', 0), at: Date.now() });
+  let project = newProject();
+  if (stored) project.meta.target = stored.meta.target;
   let inference = Matrix.infer([], {});
   let selection = new Set();
   const pressed = new Map();    // "p:q" → 押下中の方向数
@@ -32,8 +38,9 @@
   let pendingHello = null;
   let helloTimer = null;
   let drag = null;
-  let step = ls.get('kbmm.step', 0) || (project.keys.length ? 4 : 1);
-  let maxStep = Math.max(ls.get('kbmm.maxStep', 1), step);
+  let step = 1;
+  let maxStep = 1;
+  let savedState = stateKey();   // 最後に保存した (開いた) ときの内容。違えば「保存していない作業」がある
   let tab = 'km';               // 右のパネル: 'km' = キー・マトリクス, 'pl' = ピン・ログ
   let highlight = null;         // マトリクス表示で行 / 列にマウスを乗せたとき {kind, index}
   let flashBusy = false;
@@ -89,9 +96,23 @@
   let saveTimer = null;
   function scheduleSave() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(project)); } catch (e) { /* 容量超過など */ }
-    }, 300);
+    saveTimer = setTimeout(storeNow, 300);
+  }
+  function storeNow() {
+    clearTimeout(saveTimer);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(project)); } catch (e) { /* 容量超過など */ }
+  }
+
+  // ---------------------------------------------------------------- 保存していない作業
+  function stateKey() { return JSON.stringify({ meta: project.meta, keys: project.keys }); }
+  function isDirty() { return project.keys.length > 0 && stateKey() !== savedState; }
+  function markSaved() { savedState = stateKey(); renderDirty(); }
+  function renderDirty() {
+    const b = $('#btnFileMenu');
+    if (!b) return;
+    const d = isDirty();
+    b.classList.toggle('dirty', d);
+    b.title = d ? '保存していない作業があります' : '';
   }
 
   // ---------------------------------------------------------------- 元に戻す
@@ -126,11 +147,13 @@
   function rnd(v) { return Math.round(v * 1000) / 1000; }
   function pinOf(idx) { return project.pins.find((p) => p.idx === idx); }
   function pinText(idx) {
+    if (idx == null) return '?';
     if (idx === -1) return 'GND';
     const p = pinOf(idx);
     return p ? p.qmk : '#' + idx;
   }
   function pinLongText(idx) {
+    if (idx == null) return 'まだ分かりません (この行 / 列のキーを押してください)';
     if (idx === -1) return 'GND';
     const p = pinOf(idx);
     return p ? p.qmk + (p.label && p.label !== p.qmk ? ' (' + p.label + ')' : '') : 'ピン#' + idx;
@@ -191,6 +214,7 @@
     renderStepper();
     renderGuide();
     renderBanner();
+    renderDirty();
     renderBoard();
   }
 
@@ -233,7 +257,9 @@
     else if (step === 2) { ic = 'usb'; text = ready ? '接続しました。スイッチを押してみましょう' : 'キーボードを USB でつないで「接続」を押してください'; }
     else if (step === 3) {
       ic = 'keyboard';
+      const leftFixed = isFixed() ? project.keys.filter((k) => k.m && !k.pins).length : 0;
       if (!ready) text = 'キーボードが接続されていません (STEP 2)';
+      else if (leftFixed) text = '青いキーのスイッチを押してください (あと ' + leftFixed + ' 個。行と列が分かれば残りは自動で埋まります)';
       else if (singleSelected() && !singleSelected().pins) text = '選択中の点線のキーに割り当てるスイッチを押してください';
       else text = n ? n + ' 個のキーを記録しました。続けて押してください' : 'スイッチを左上から順に 1 つずつ押してください';
     } else if (step === 4) { ic = 'pointer'; text = 'キーをドラッグして、実際の位置・大きさに合わせます'; }
@@ -262,6 +288,9 @@
         info('行・列の番号は、ピンが反応した順に付けています。\n変えるときは、右の「マトリクス」の「行・列の番号の付け方」で。') + '</div>';
     } else mm.innerHTML = '';
     $('#demoPanel').hidden = !(device && device.kind === 'demo');
+    $$('[data-free-only]').forEach((el) => { el.hidden = isFixed(); });
+    const vn = viaNoteHtml();
+    $$('[data-via-note]').forEach((el) => { if (el.innerHTML !== vn) el.innerHTML = vn; el.hidden = !vn; });
   }
 
   // ---------------------------------------------------------------- 接続の表示
@@ -489,8 +518,12 @@
       if (!already) { pushUndo(); key.dirs[dir] = true; }
       const target = singleSelected();
       if (already && target && !target.pins && target.id !== key.id) {
-        toast('このスイッチは既に別のキーに割り当て済みです。割り当て直すには、そのキーで「割当解除」してください。', 4000);
-        selection = new Set([key.id]);
+        if (isFixed() && inference.pos[key.id]) {
+          toast('このスイッチは 行 ' + inference.pos[key.id][0] + ' / 列 ' + inference.pos[key.id][1] + ' のキーです (割り当て済み)。青いキーのスイッチを押してください。', 4000);
+        } else {
+          toast('このスイッチは既に別のキーに割り当て済みです。割り当て直すには、そのキーで「割当解除」してください。', 4000);
+          selection = new Set([key.id]);
+        }
       }
       setLastEvent('登録済みのキー <b>' + esc(KC.display(key.kc) || '') + '</b><br><span class="muted">' + esc(desc) + '</span>');
       refresh();
@@ -499,13 +532,27 @@
 
     const target = singleSelected();
     if (target && !target.pins) {
+      const bad = fixedMismatch(target, pins);
+      if (bad) {
+        setLastEvent('<b>位置が合いません</b><br><span class="muted">' + esc(desc) + ' — ' + esc(bad) + '</span>');
+        toast(bad, 5000);
+        refresh();
+        return;
+      }
       pushUndo();
       target.pins = pins;
       target.dirs = { [dir]: true };
       target.detect = ++project.detectSeq;
+      const filled = autoFillFixed();
       const next = nextKey(target, (k) => !k.pins);
       selection = new Set(next ? [next.id] : []);
-      setLastEvent('<b>割り当てました</b><br><span class="muted">' + esc(desc) + '</span>');
+      setLastEvent('<b>割り当てました</b>' + (filled ? ' (ほかに ' + filled + ' 個を自動で割り当て)' : '') +
+        '<br><span class="muted">' + esc(desc) + '</span>');
+      if (isFixed() && !project.keys.some((k) => k.m && !k.pins)) {
+        toast('すべてのキーのピンが分かりました。「次へ」で進んでください。', 5000);
+      }
+    } else if (isFixed()) {
+      setLastEvent('VIA の JSON にないスイッチ<br><span class="muted">' + esc(desc) + ' — 青いキーを選んでから押してください</span>');
     } else if ($('#optAutoAdd').checked) {
       pushUndo();
       const c = project.cursor;
@@ -518,6 +565,58 @@
       setLastEvent('未割り当てのスイッチ<br><span class="muted">' + esc(desc) + ' — キーを選択してから押すと割り当てられます</span>');
     }
     refresh();
+  }
+
+  // ---------------------------------------------------------------- VIA の JSON の行・列の番号を使うとき (fixed)
+  function isFixed() { return project.meta.order === 'fixed' && project.keys.some((k) => k.m); }
+
+  /** 選択中のキー (VIA の JSON の位置) と、押したスイッチのピンが合わなければ理由を返す */
+  function fixedMismatch(k, pins) {
+    if (!isFixed() || !k.m || pins[0] === -1) return '';
+    const inf = inference;
+    if (inf.mode !== 'matrix') return '';
+    const sure = (p) => p != null && !inf.unsure.includes(p);
+    const rp = inf.rows[k.m[0]], cp = inf.cols[k.m[1]];
+    if (sure(rp) && !pins.includes(rp)) {
+      return '選択中のキー (行 ' + k.m[0] + ' / 列 ' + k.m[1] + ') の行のピンは ' + pinText(rp) + ' のはずですが、押したスイッチは違うピンです。青いキーのスイッチを押してください。';
+    }
+    if (sure(cp) && !pins.includes(cp)) {
+      return '選択中のキー (行 ' + k.m[0] + ' / 列 ' + k.m[1] + ') の列のピンは ' + pinText(cp) + ' のはずですが、押したスイッチは違うピンです。青いキーのスイッチを押してください。';
+    }
+    return '';
+  }
+
+  /**
+   * 行のピンと列のピンが両方分かったキーに、スイッチを押さなくてもピンを割り当てる
+   * (行×列のマトリクスなら、行 r と列 c の交点のスイッチは必ず「行 r のピン ─ 列 c のピン」)。
+   * 戻り値: 割り当てた数
+   */
+  function autoFillFixed() {
+    if (!isFixed()) return 0;
+    let total = 0;
+    for (let round = 0; round < 3; round++) {
+      const inf = Matrix.infer(project.keys, inferOpts());
+      if (inf.mode !== 'matrix' || inf.errors.length || inf.hasDiodes == null) break;
+      const sure = (p) => p != null && !inf.unsure.includes(p);
+      const used = new Set(project.keys.filter((k) => k.pins).map((k) => pairKey(k.pins)));
+      let n = 0;
+      project.keys.forEach((k) => {
+        if (k.pins || !k.m) return;
+        const rp = inf.rows[k.m[0]], cp = inf.cols[k.m[1]];
+        if (!sure(rp) || !sure(cp)) return;
+        const pins = rp < cp ? [rp, cp] : [cp, rp];
+        if (used.has(pairKey(pins))) return;
+        const driven = inf.diode === 'COL2ROW' ? rp : cp;
+        k.pins = pins;
+        k.dirs = inf.hasDiodes === false ? { fwd: true, rev: true } : (driven === pins[0] ? { fwd: true } : { rev: true });
+        k.auto = true;
+        used.add(pairKey(pins));
+        n++;
+      });
+      total += n;
+      if (!n) break;
+    }
+    return total;
   }
 
   function singleSelected() {
@@ -577,6 +676,8 @@
     renderGuide();
     renderStepper();
     renderBanner();
+    renderDirty();
+    renderPrev();
     scheduleSave();
   }
 
@@ -610,7 +711,7 @@
   /** 「次」の枠 (次のキーを置く場所) を出すか */
   function showCursor() {
     const sel = singleSelected();
-    return $('#optAutoAdd').checked && step <= 3 && !(sel && !sel.pins);
+    return $('#optAutoAdd').checked && step <= 3 && !(sel && !sel.pins) && !isFixed();
   }
 
   /** 表示するもの (キーと「次」の枠) の範囲 (u) */
@@ -686,7 +787,7 @@
     svgEl('rect', { x: v.vx, y: v.vy, width: v.vw, height: v.vh, fill: 'url(#grid)' }, svg);
     svgEl('rect', { x: v.vx, y: v.vy, width: v.vw, height: v.vh, fill: 'url(#grid1)' }, svg);
 
-    const reversed = new Set(inference.reversedKeys || []);
+    const reversed = new Set((inference.reversedKeys || []).concat(inference.mismatchKeys || []));
     project.keys.forEach((k) => {
       const pos = inference.pos[k.id];
       const cls = ['key'];
@@ -834,6 +935,7 @@
     position: 'キーの位置順 (上から / 左から)',
     pin: 'マイコンのピンの並び順',
     manual: '手動で並べる',
+    fixed: 'VIA の JSON の番号',
   };
 
   function chip(p, role, index) {
@@ -879,8 +981,9 @@
       html += '</table></div>';
     }
 
-    html += '<h4>行・列の番号の付け方 ' + info('・ピンが反応した順: ピンが最初に反応した順に 0, 1, 2… と番号を付けます。キーを動かしても番号は変わりません。\n・キーの位置順: 上の行・左の列から順に番号を付けます。\n・マイコンのピンの並び順: ピンの番号の順です。\n・手動: 矢印で並べ替えます。') + '</h4><select id="optOrder">' +
-      Object.keys(ORDER_LABELS).map((o) => '<option value="' + o + '"' + ((m.order || 'detect') === o ? ' selected' : '') + '>' + ORDER_LABELS[o] + '</option>').join('') +
+    html += '<h4>行・列の番号の付け方 ' + info('・ピンが反応した順: ピンが最初に反応した順に 0, 1, 2… と番号を付けます。キーを動かしても番号は変わりません。\n・キーの位置順: 上の行・左の列から順に番号を付けます。\n・マイコンのピンの並び順: ピンの番号の順です。\n・手動: 矢印で並べ替えます。\n・VIA の JSON の番号: 読み込んだ VIA の JSON と同じ番号にします (VIA の JSON から Vial を作るとき)。') + '</h4><select id="optOrder">' +
+      Object.keys(ORDER_LABELS).filter((o) => o !== 'fixed' || project.keys.some((k) => k.m))
+        .map((o) => '<option value="' + o + '"' + ((m.order || 'detect') === o ? ' selected' : '') + '>' + ORDER_LABELS[o] + '</option>').join('') +
       '</select>';
     if (m.order === 'manual') {
       const list = (pins, role) => '<div class="order-list' + (role === 'col' ? ' cols' : '') + '">' + pins.map((p, i) =>
@@ -890,7 +993,7 @@
       if (inf.mode === 'matrix') html += '<p class="hint">行</p>' + list(inf.rows, 'row');
       html += '<p class="hint">' + (inf.mode === 'direct' ? 'ピン' : '列') + '</p>' + list(inf.cols, 'col');
     }
-    if (inf.mode === 'matrix') {
+    if (inf.mode === 'matrix' && m.order !== 'fixed') {
       html += '<div class="with-info" style="margin-top:12px"><label class="switch small"><input type="checkbox" id="optSwap"' + (m.swap ? ' checked' : '') + '><i></i> 行と列を入れ替える</label>' +
         info('ピンの数が少ない方を行にしています。逆の場合はオンにしてください (ダイオードの向きも入れ替わります)。') + '</div>';
     }
@@ -960,7 +1063,7 @@
       '<span>キーコード <b>' + withKc + '</b></span>';
     if (inference.mode === 'matrix') s += sep + '<span>マトリクス <b>' + inference.rows.length + '×' + inference.cols.length + '</b> ' + inference.diode + '</span>';
     if (inference.mode === 'direct') s += sep + '<span>直結 <b>' + inference.cols.length + '</b> ピン</span>';
-    if (step <= 3) s += sep + '<span>次の位置 <b>' + project.cursor.x + ', ' + project.cursor.y + '</b></span>';
+    if (step <= 3 && !isFixed()) s += sep + '<span>次の位置 <b>' + project.cursor.x + ', ' + project.cursor.y + '</b></span>';
     $('#statusbar').innerHTML = s;
     $('#btnUndo').disabled = !undoStack.length;
     $('#btnRedo').disabled = !redoStack.length;
@@ -1251,12 +1354,71 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   }
 
-  function saveProject() {
+  /** プロジェクトを保存する。保存できたら true (キャンセルなら false) */
+  async function saveProject() {
     readMetaForm();
-    download(Ex.folderName(project.meta.name) + '.kbmm.json', JSON.stringify(project, null, 2));
+    rememberBoard();
+    const name = Ex.folderName(project.meta.name) + '.kbmm.json';
+    const text = JSON.stringify(project, null, 2);
+    if (desktop && desktop.saveFile) {
+      let r;
+      try { r = await desktop.saveFile(name, text); } catch (e) { alert('保存できませんでした: ' + e.message); return false; }
+      if (!r || !r.saved) return false;
+      markSaved();
+      toast('保存しました: ' + r.path, 4000);
+      return true;
+    }
+    download(name, text);
+    markSaved();
+    toast('保存しました (ダウンロード: ' + name + ')', 4000);
+    return true;
   }
 
-  function openFile() {
+  /** 開いたプロジェクトを今のプロジェクトにする */
+  function setProject(p, toStep) {
+    project = p;
+    undoStack = []; redoStack = [];
+    selection = new Set();
+    fillMetaForm();
+    refresh();
+    markSaved();
+    goStep(toStep);
+  }
+
+  function prevSession() {
+    const prev = ls.get(PREV_KEY, null);
+    return prev && prev.project && prev.project.keys && prev.project.keys.length ? prev : null;
+  }
+
+  function openPrev() {
+    const prev = prevSession();
+    if (!prev) { toast('前回の作業はありません'); return; }
+    if (isDirty() && !confirm('保存していない今の作業内容を破棄して、前回の作業を開きますか？')) return;
+    const p = normalizeProject(prev.project);
+    // 接続がいる STEP 3 の途中だったなら、つなぎ直してから続ける
+    setProject(p, prev.step >= 4 ? prev.step : (device && device.ready ? 3 : 1));
+    toast('前回の作業を開きました (' + p.keys.length + ' キー)');
+  }
+
+  function renderPrev() {
+    const prev = prevSession();
+    const card = $('#btnResume');
+    if (card) {
+      const show = !!prev && !project.keys.length;
+      card.hidden = !show;
+      if (show) {
+        const d = new Date(prev.at || Date.now());
+        card.querySelector('small').textContent = (prev.project.meta && prev.project.meta.name || '無題') + ' · ' +
+          prev.project.keys.length + ' キー · ' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' +
+          String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      }
+    }
+    const item = $('#btnOpenPrev');
+    if (item) item.disabled = !prev;
+  }
+
+  function openFile(keepVia) {
+    if (keepVia !== true) fileWantsVial = false;
     const fi = $('#fileInput');
     fi.value = '';
     fi.click();
@@ -1294,21 +1456,147 @@
     toast(added.length + ' 個のキーを読み込みました。選択中 (青) のキーに対応するスイッチを押すと、順に割り当てられます。', 5000);
   }
 
+  // ---------------------------------------------------------------- 作ったキーボードを覚えておく
+  // VIA の JSON から Vial を作るときに、同じ USB ID (VID / PID) のキーボードのピンとキーコードを使う
+  const BOARDS_KEY = 'kbmm.boards.v1';
+
+  function boardEntry(p, inf) {
+    if (!p || inf.mode !== 'matrix' || inf.errors.length || inf.unsure.length) return null;
+    if (inf.rows.some((x) => x == null) || inf.cols.some((x) => x == null)) return null;
+    let vid, pid;
+    try { vid = Ex.hex4(p.meta.vid); pid = Ex.hex4(p.meta.pid); } catch (e) { return null; }
+    const keymap = {};
+    p.keys.forEach((k) => {
+      const pos = inf.pos[k.id];
+      if (pos && k.kc && k.kc !== 'KC_NO') keymap[pos[0] + ',' + pos[1]] = KC.normalize(k.kc);
+    });
+    return {
+      vid: vid, pid: pid, name: p.meta.name, target: p.meta.target, mcu: p.mcu,
+      pins: p.pins.map((x) => ({ idx: x.idx, qmk: x.qmk, label: x.label })),
+      rows: inf.rows.slice(), cols: inf.cols.slice(), diode: inf.diode, hasDiodes: inf.hasDiodes,
+      keymap: keymap, savedAt: Date.now(),
+    };
+  }
+
+  function rememberBoard(p, inf) {
+    const e = boardEntry(p || project, inf || inference);
+    if (!e) return;
+    const list = ls.get(BOARDS_KEY, []).filter((x) => !(x.vid === e.vid && x.pid === e.pid));
+    list.unshift(e);
+    ls.set(BOARDS_KEY, list.slice(0, 30));
+  }
+
+  function findBoard(vid, pid, rows, cols) {
+    return ls.get(BOARDS_KEY, []).find((x) => x.vid === vid && x.pid === pid &&
+      x.rows.length === rows && x.cols.length === cols) || null;
+  }
+
+  /** 覚えていたピン (とキーコード) を、VIA の JSON から読み込んだキーに当てはめる */
+  function applyBoard(mem) {
+    project.pins = mem.pins.map((x) => Object.assign({}, x, { disabled: false }));
+    if (mem.mcu) project.mcu = mem.mcu;
+    if (mem.target) project.meta.target = mem.target;
+    let n = 0, kc = 0;
+    project.keys.forEach((k) => {
+      if (!k.m) return;
+      const rp = mem.rows[k.m[0]], cp = mem.cols[k.m[1]];
+      if (rp == null || cp == null) return;
+      const pins = rp < cp ? [rp, cp] : [cp, rp];
+      const driven = mem.diode === 'ROW2COL' ? cp : rp;
+      k.pins = pins;
+      k.dirs = mem.hasDiodes === false ? { fwd: true, rev: true } : (driven === pins[0] ? { fwd: true } : { rev: true });
+      const code = mem.keymap && mem.keymap[k.m[0] + ',' + k.m[1]];
+      if (code) { k.kc = code; kc++; }
+      n++;
+    });
+    return { keys: n, keycodes: kc };
+  }
+
+  // ---------------------------------------------------------------- VIA の JSON から Vial を作る
+  let fileWantsVial = false;
+
+  function openViaFile() {
+    fileWantsVial = true;
+    openFile(true);
+  }
+
+  /**
+   * VIA の JSON を読み込む。行・列の番号は JSON のまま使い (fixed)、ピンは
+   *  ・このアプリで作ったキーボード (同じ VID / PID) なら、覚えていたものを使う
+   *  ・そうでなければ KBProbe で調べる (各行・各列のスイッチを 1 回ずつ押せば、残りは自動で埋まる)
+   * wantVial: 書き込むキーマップを Vial にする
+   */
+  function importVia(obj, wantVial) {
+    let v;
+    try { v = KLE.parseVia(obj); } catch (e) { alert('VIA の JSON を読み込めませんでした: ' + e.message); return; }
+    if (!v.keys.length) { alert('VIA の JSON にキーが見つかりませんでした'); return; }
+    if (isDirty() && !confirm('保存していない今の作業内容を破棄して、VIA の JSON' + (v.name ? '「' + v.name + '」' : '') + 'を読み込みますか？')) return;
+    const keep = { pins: project.pins, mcu: project.mcu, target: project.meta.target };
+    project = newProject();
+    project.pins = keep.pins.map((p) => Object.assign({}, p, { disabled: false }));
+    project.mcu = keep.mcu;
+    project.meta.target = keep.target;
+    const m = project.meta;
+    if (v.name) m.name = v.name;
+    if (v.vid) m.vid = v.vid;
+    if (v.pid) m.pid = v.pid;
+    m.order = 'fixed';
+    v.keys.forEach((k) => makeKey(k.x, k.y, { w: k.w, h: k.h, r: k.r, rx: k.rx, ry: k.ry, m: k.m }));
+    undoStack = []; redoStack = [];
+    const mem = v.vid && v.pid ? findBoard(v.vid, v.pid, v.rows, v.cols) : null;
+    const used = mem ? applyBoard(mem) : null;
+    const notes = [];
+    if (v.skipped.options) notes.push('レイアウトの選択肢は既定のものだけを使います (' + v.skipped.options + ' 個のキーを省きました)。');
+    if (v.skipped.encoders) notes.push('ロータリーエンコーダー (' + v.skipped.encoders + ' 個) には対応していないため省きました。');
+    m.via = { name: v.name || '', keys: v.keys.length, remembered: !!(used && used.keys), notes: notes };
+    if (wantVial) { qmkKeymap = 'vial'; ls.set('kbmm.keymap', 'vial'); }
+    const first = KLE.sortKeys(project.keys.filter((k) => !k.pins))[0];
+    selection = new Set(first ? [first.id] : []);
+    fillMetaForm();
+    refresh();
+    if (used && used.keys === project.keys.length) {
+      goStep(used.keycodes ? 6 : 5);
+      toast('ピン' + (used.keycodes ? 'とキーコード' : '') + 'は、以前このアプリで作ったときのものを使いました。', 6000);
+    } else {
+      goStep(device && device.ready ? 3 : 1);
+      toast('VIA の JSON にはピンの情報がないため、KBProbe で調べます。青いキーのスイッチを押していきます。', 6000);
+    }
+  }
+
+  /** VIA の JSON から作っているときの案内 (左のパネル) */
+  function viaNoteHtml() {
+    const v = project.meta.via;
+    if (!v || !isFixed()) return '';
+    const left = project.keys.filter((k) => k.m && !k.pins).length;
+    let body;
+    if (!left) {
+      body = v.remembered ? 'ピンは、以前このアプリで作ったときのものを使っています。' : 'すべてのキーのピンが分かりました。';
+      if (step === 6) body += desktop ? ' 「Vial」を選んで「ビルドして書き込む」を押すと、このキーボードに書き込みます。' : ' ビルドと書き込みはデスクトップ版で行えます。';
+    } else {
+      body = step >= 3 ? '青いキーのスイッチを押してください (あと ' + left + ' 個)。' : 'ピンを調べるため、KBProbe を書き込みます。';
+    }
+    const tip = 'VIA の JSON の行・列の番号はそのまま使います。\n' +
+      'ピンは VIA の JSON に入っていないため、KBProbe で調べます。各行・各列のスイッチが 1 回ずつ分かれば、残りのキーは自動で割り当てます。\n' +
+      'このアプリで作ったキーボード (同じ Vendor ID / Product ID) なら、覚えていたピンとキーコードを使います。' +
+      (v.notes && v.notes.length ? '\n\n' + v.notes.join('\n') : '');
+    return '<div class="via-note">' + icon('layers') + '<div><b>VIA の JSON から作成中' + (v.name ? ': ' + esc(v.name) : '') + '</b>' +
+      '<span>' + esc(body) + '</span></div>' + info(tip) + '</div>';
+  }
+
   function initFiles() {
     $('#fileInput').addEventListener('change', async (e) => {
       const f = e.target.files[0];
+      const wantVial = fileWantsVial;
+      fileWantsVial = false;
       if (!f) return;
       const text = await f.text();
       let obj = null;
       try { obj = JSON.parse(text); } catch (err) { /* KLE の Raw data かもしれない */ }
+      if (KLE.isVia(obj)) { importVia(obj, wantVial); return; }
+      if (wantVial) { alert('VIA の JSON ではありません (matrix と layouts.keymap がありません)'); return; }
       if (obj && obj.app === 'kb-matrix-mapper') {
-        if (project.keys.length && !confirm('現在の作業内容を破棄して開きますか？')) return;
-        pushUndo();
-        project = normalizeProject(obj);
-        selection = new Set();
-        fillMetaForm();
-        refresh();
-        goStep(4);
+        if (isDirty() && !confirm('保存していない今の作業内容を破棄して開きますか？')) return;
+        setProject(normalizeProject(obj), 4);
         toast('プロジェクトを開きました');
         return;
       }
@@ -1353,6 +1641,7 @@
       alert('書き出せません (QMK の keyboard.json の決まりに合いません):\n\n' + bad.slice(0, 10).join('\n'));
       return null;
     }
+    rememberBoard();
     return prep;
   }
 
@@ -2445,6 +2734,8 @@
     }));
     $('#btnFlashProbe').addEventListener('click', flashProbe);
     $('#btnDemo1').addEventListener('click', () => { connectDemo(); goStep(3); });
+    $('#btnViaToVial').addEventListener('click', openViaFile);
+    $('#btnViaVial').addEventListener('click', () => { $('#fileMenu').hidden = true; openViaFile(); });
 
     // STEP 2
     $('#btnConnect').addEventListener('click', () => connectSerial());
@@ -2468,7 +2759,7 @@
     $('#metaTarget').addEventListener('change', () => { if (desktop) renderQmkBox(true); });
     $$('[data-export]').forEach((b) => b.addEventListener('click', () => doExport(b.dataset.export)));
     $('#btnFlashFile').addEventListener('click', () => pickFirmwareFile('qmk'));
-    $('#btnSaveProject').addEventListener('click', saveProject);
+    $('#btnSaveProject').addEventListener('click', () => saveProject());
 
     // ツールバー
     $('#btnAddKey').addEventListener('click', () => {
@@ -2505,7 +2796,7 @@
     // ファイル
     $('#btnNew').addEventListener('click', () => {
       $('#fileMenu').hidden = true;
-      if (project.keys.length && !confirm('現在の作業内容を破棄して新規作成しますか？ (必要なら先に「保存」してください)')) return;
+      if (isDirty() && !confirm('保存していない今の作業内容を破棄して新規作成しますか？ (必要なら先に「保存」してください)')) return;
       const pins = project.pins, mcu = project.mcu, target = project.meta.target;
       project = newProject();
       project.pins = pins.map((p) => Object.assign({}, p, { disabled: false }));
@@ -2520,6 +2811,8 @@
     $('#btnOpen').addEventListener('click', () => { $('#fileMenu').hidden = true; openFile(); });
     $('#btnSave').addEventListener('click', () => { $('#fileMenu').hidden = true; saveProject(); });
     $('#btnImportKle').addEventListener('click', () => { $('#fileMenu').hidden = true; openFile(); });
+    $('#btnOpenPrev').addEventListener('click', () => { $('#fileMenu').hidden = true; openPrev(); });
+    $('#btnResume').addEventListener('click', openPrev);
 
     // モーダル
     $('#modalClose').addEventListener('click', closeModal);
@@ -2543,12 +2836,47 @@
     initBoardEvents();
     initKeyboard();
     initFiles();
+    initUnload();
+    rememberPrev();
     fillMetaForm();
     renderBoardCards();
     setTab(tab);
     refresh();
+    markSaved();
     goStep(step);
     if (!ls.get('kbmm.welcomed', false)) openWelcome();
+  }
+
+  /** 前回の作業のキーボードも覚えておく (VIA の JSON から Vial を作るときに使う) */
+  function rememberPrev() {
+    if (!stored || !stored.keys.length) return;
+    try {
+      const m = stored.meta;
+      const inf = Matrix.infer(stored.keys, { swap: m.swap, order: m.order || 'detect', manualRows: m.manualRows || [], manualCols: m.manualCols || [] });
+      if (!findBoard(Ex.hex4(m.vid), Ex.hex4(m.pid), inf.rows.length, inf.cols.length)) rememberBoard(stored, inf);
+    } catch (e) { /* 覚えられない (ピン未確定など) */ }
+  }
+
+  // ---------------------------------------------------------------- 閉じるとき
+  // 保存していない作業があれば警告する。
+  // ブラウザ版はブラウザの確認画面、デスクトップ版は「保存する / 保存せずに閉じる / キャンセル」を出す (electron/main.js)
+  function initUnload() {
+    window.addEventListener('beforeunload', (e) => {
+      storeNow();
+      if (!isDirty()) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
+    window.addEventListener('pagehide', storeNow);
+    if (desktop && desktop.onSaveRequest) {
+      // デスクトップ版の確認画面で「保存する」: 保存できたら閉じる (再読み込みなら再読み込み)
+      desktop.onSaveRequest(async (then) => {
+        const ok = await saveProject();
+        if (!ok) { toast('保存しなかったので、閉じるのをやめました'); return; }
+        if (then === 'reload') location.reload();
+        else window.close();
+      });
+    }
   }
 
   // テスト用に一部を公開
@@ -2560,6 +2888,7 @@
     handleLine: onDeviceLine,
     goStep: goStep,
     flashFirmware: flashFirmware,
+    isDirty: isDirty,
   };
 
   init();
