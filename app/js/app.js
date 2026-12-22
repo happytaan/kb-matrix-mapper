@@ -1525,7 +1525,8 @@
    *  ・そうでなければ KBProbe で調べる (各行・各列のスイッチを 1 回ずつ押せば、残りは自動で埋まる)
    * wantVial: 書き込むキーマップを Vial にする
    */
-  function importVia(obj, wantVial) {
+  /** layers: 変換画面で読み込んだキーマップ (全レイヤー。キーは "行,列") があれば、キーコードに使う */
+  function importVia(obj, wantVial, layers) {
     let v;
     try { v = KLE.parseVia(obj); } catch (e) { alert('VIA の JSON を読み込めませんでした: ' + e.message); return; }
     if (!v.keys.length) { alert('VIA の JSON にキーが見つかりませんでした'); return; }
@@ -1545,6 +1546,11 @@
     const mem = v.vid && v.pid ? findBoard(v.vid, v.pid, v.rows, v.cols) : null;
     const used = mem ? applyBoard(mem) : null;
     const notes = [];
+    if (layers && layers.length) {
+      project.keys.forEach((k) => { const kc = layers[0][k.m.join(',')]; if (kc) k.kc = kc; });
+      project.extraLayers = layers.slice(1).map((l) => Object.assign({}, l));
+      notes.push('キーマップは変換の画面で読み込んだもの (' + layers.length + ' レイヤー) を使います。');
+    }
     if (v.skipped.options) notes.push('レイアウトの選択肢は既定のものだけを使います (' + v.skipped.options + ' 個のキーを省きました)。');
     if (v.skipped.encoders) notes.push('ロータリーエンコーダー (' + v.skipped.encoders + ' 個) には対応していないため省きました。');
     m.via = { name: v.name || '', keys: v.keys.length, remembered: !!(used && used.keys), notes: notes };
@@ -1558,7 +1564,8 @@
       toast('ピン' + (used.keycodes ? 'とキーコード' : '') + 'は、以前このアプリで作ったときのものを使いました。', 6000);
     } else {
       goStep(device && device.ready ? 3 : 1);
-      toast('VIA の JSON にはピンの情報がないため、KBProbe で調べます。青いキーのスイッチを押していきます。', 6000);
+      toast('VIA の JSON にはピンの情報がないため、KBProbe で調べます。青いキーのスイッチを押していきます。' +
+        (layers && layers.length ? ' キーマップ (' + layers.length + ' レイヤー) は引き継いでいます。' : ''), 6000);
     }
   }
 
@@ -2906,7 +2913,7 @@
     isFlashing: () => flashBusy,
     boardsFor: (vid, pid) => ls.get(BOARDS_KEY, []).filter((x) => x.vid === vid && x.pid === pid),
     rememberBoard: (p, inf) => rememberBoard(p, inf),
-    openViaInEditor: (obj) => { setMode('make'); importVia(obj, true); },
+    openViaInEditor: (obj, layers) => { setMode('make'); importVia(obj, true, layers); },
     setMode: setMode,
     get mode() { return mode; },
   };

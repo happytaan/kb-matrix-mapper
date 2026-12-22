@@ -275,7 +275,9 @@
       problems.push('このマイコン (' + [info.processor || info.development_board || '不明', info.bootloader].filter(Boolean).join(' / ') +
         ') はこのアプリでは書き込めません。対応: ATmega32U4 (Pro Micro / Elite-C)、RP2040。');
     }
-    const rows = (mp.rows || []).map(String), cols = (mp.cols || []).map(String);
+    // QMK の JSON では、使わないピンは null (NO_PIN)
+    const pin = function (x) { return x == null ? 'NO_PIN' : String(x); };
+    const rows = (mp.rows || []).map(pin), cols = (mp.cols || []).map(pin);
     if (!mp.direct && !mp.custom && (!rows.length || !cols.length)) problems.push('行と列のピン (matrix_pins) が見つかりませんでした。');
     const usb = info.usb || {};
     const wiring = { target: target, rows: rows, cols: cols, diode: String(info.diode_direction || 'COL2ROW').toUpperCase() };

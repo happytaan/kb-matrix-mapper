@@ -15,7 +15,10 @@
     kb: null,           // 接続した QMK キーボード (WebHID)
     src: null,          // 配線: 'memory' | 'qmk' | 'manual'
     memory: null,       // このアプリで作ったときの記録
-    search: null,       // QMK の定義を探した結果 { busy, list, error }
+    search: null,       // QMK の定義を探した結果 { busy, list, error, ids }
+    srcUser: false,     // 配線の選び方をユーザーが選んだ (自動で切り替えない)
+    query: '',          // 名前で探す
+    shown: [],          // いま一覧に出している候補 (def-pick の番号)
     def: null,          // 選んだ QMK の定義 { label, parsed, keymap }
     manual: { target: 'promicro', rows: '', cols: '', diode: 'COL2ROW' },
     kmSrc: null,        // キーマップ: 'kb' | 'memory' | 'def' | 'empty' (null = 自動)
@@ -84,6 +87,34 @@
 
   function sameUsb() { return st.kb && st.via && st.kb.vid === st.via.vid && st.kb.pid === st.via.pid; }
 
+  /** ピンを探す USB ID: VIA の JSON のものと、接続したキーボードのもの (違うときは両方で探す) */
+  function usbIds() {
+    const ids = [];
+    const add = (vid, pid, from) => {
+      if (!vid || !pid) return;
+      const x = ids.find((i) => i.vid === vid && i.pid === pid);
+      if (x) x.from = 'both';
+      else ids.push({ vid: vid, pid: pid, from: from });
+    };
+    if (st.via) add(st.via.vid, st.via.pid, 'json');
+    if (st.kb) add(st.kb.vid, st.kb.pid, 'kb');
+    return ids;
+  }
+  const FROM_LABEL = { json: 'VIA の JSON', kb: 'キーボード', both: 'JSON・キーボード' };
+
+  /** このアプリで作ったキーボードの記録 (どちらかの USB ID が同じもの。行と列の数が JSON と同じものを優先) */
+  function findMemory() {
+    const v = st.via;
+    let all = [];
+    usbIds().forEach((id) => { all = all.concat(A.boardsFor(id.vid, id.pid)); });
+    return all.find((m) => m.rows.length === v.rows && m.cols.length === v.cols) || all[0] || null;
+  }
+
+  /** 配線の選び方 (ユーザーが選んでいなければ、前に作ったとき → QMK の定義) */
+  function autoSource() {
+    if (!st.srcUser) st.src = st.memory ? 'memory' : 'qmk';
+  }
+
   function randomUid() { const a = new Uint8Array(8); crypto.getRandomValues(a); return Array.from(a); }
 
   // ------------------------------------------------------------ VIA の JSON
@@ -97,12 +128,13 @@
     st.kmSrc = null;
     st.def = null;
     st.search = null;
-    const mems = A.boardsFor(v.vid, v.pid);
-    st.memory = mems.find((m) => m.rows.length === v.rows && m.cols.length === v.cols) || mems[0] || null;
-    st.src = st.memory ? 'memory' : 'qmk';
+    st.srcUser = false;
+    st.query = '';
+    st.memory = findMemory();
+    autoSource();
     if (!st.memory && !st.manual.rows) st.manual.target = A.probe() && /2040/.test(A.probe().mcu) ? 'rp2040' : st.manual.target;
     render();
-    if (st.src === 'qmk' && desktop && desktop.findQmkDefinitions) search();
+    if (st.src === 'qmk') search();
     if (st.kb && st.kb.client && sameUsb()) readKeymap();
     const sk = v.skipped;
     const skipped = [sk.options && '選択式レイアウトの別の選択肢 ' + sk.options + ' 個', sk.encoders && 'エンコーダー ' + sk.encoders + ' 個', sk.decals && '飾り ' + sk.decals + ' 個']
@@ -124,22 +156,107 @@
   }
 
   // ------------------------------------------------------------ QMK の定義
+  // 内蔵の一覧 (QMK のキーボードの配線。js/qmkboards.js、使うときに読み込む)
+  let boardsPromise = null;
+  function loadBoards() {
+    if (window.QmkBoards) return Promise.resolve(window.QmkBoards);
+    if (!boardsPromise) {
+      boardsPromise = new Promise((resolve) => {
+        const el = document.createElement('script');
+        el.src = 'js/qmkboards.js';
+        el.onload = () => resolve(window.QmkBoards || null);
+        el.onerror = () => { boardsPromise = null; resolve(null); };
+        document.head.appendChild(el);
+      });
+    }
+    return boardsPromise;
+  }
+
+  /** 内蔵の一覧の 1 行を候補にする */
+  function boardCand(row, from) {
+    const e = {};
+    window.QmkBoards.fields.forEach((f, i) => { e[f] = row[i] || ''; });
+    const split = (x) => (x ? x.split(' ') : []);
+    const w = { target: e.t, rows: split(e.r), cols: split(e.c), diode: e.d === 'R' ? 'ROW2COL' : 'COL2ROW' };
+    return {
+      kb: e.k, label: '内蔵の一覧', builtin: true, from: from,
+      parsed: { wiring: w, problems: [], notes: [], name: e.n, manufacturer: e.m, vid: e.v ? '0x' + e.v : '', pid: e.p ? '0x' + e.p : '' },
+    };
+  }
+
+  function candKey(c) { return (c.builtin ? 'builtin' : c.label) + ':' + c.kb; }
+  function wiringKey(w) { return [w.target, w.rows.join(' '), w.cols.join(' '), w.diode].join('|'); }
+
+  function withFit(c) {
+    const w = c.parsed.wiring;
+    c.fit = c.parsed.problems.length ? 0 : (w.rows.length === st.via.rows && w.cols.length === st.via.cols ? 2 : 1);
+    return c;
+  }
+
+  function sortCands(list) {
+    return list.sort((a, b) => (b.fit - a.fit) || ((b.own ? 1 : 0) - (a.own ? 1 : 0)) || ((a.builtin ? 1 : 0) - (b.builtin ? 1 : 0)) ||
+      (a.kb < b.kb ? -1 : a.kb > b.kb ? 1 : 0));
+  }
+
+  /** USB ID が同じキーボードの定義を探す (JSON とキーボードの USB ID の両方で) */
   async function search() {
-    if (!st.via || !desktop || !desktop.findQmkDefinitions) return;
-    st.search = { busy: true, list: [] };
-    render();
-    let r;
-    try { r = await desktop.findQmkDefinitions(st.via.vid, st.via.pid); } catch (e) { r = { ok: false, error: e.message, list: [] }; }
-    const list = (r.list || []).map((c) => {
-      const parsed = Conv.parseQmkDefinition(c.files);
-      const w = parsed.wiring;
-      const fit = parsed.problems.length ? 0 : (w.rows.length === st.via.rows && w.cols.length === st.via.cols ? 2 : 1);
-      return Object.assign({}, c, { parsed: parsed, fit: fit });
-    }).sort((a, b) => (b.fit - a.fit) || (b.own - a.own));
-    st.search = { busy: false, list: list, error: r.ok ? '' : r.error || '' };
+    if (!st.via) return;
+    const ids = usbIds();
+    const token = {};
+    st.searchToken = token;
+    st.search = { busy: true, list: [], ids: ids, error: '' };
+    renderSearch();
+    const local = [], builtin = [];
+    let error = '';
+    if (desktop && desktop.findQmkDefinitions) {
+      for (const id of ids) {
+        let r;
+        try { r = await desktop.findQmkDefinitions(id.vid, id.pid); } catch (e) { r = { ok: false, error: e.message, list: [] }; }
+        if (!r.ok && r.error) error = r.error;
+        (r.list || []).forEach((c) => local.push(Object.assign({}, c, { parsed: Conv.parseQmkDefinition(c.files), from: id.from })));
+      }
+    }
+    const boards = await loadBoards();
+    if (boards) {
+      ids.forEach((id) => {
+        const v = id.vid.slice(2), p = id.pid.slice(2);
+        boards.list.forEach((row) => { if (row[3] === v && row[4] === p) builtin.push(boardCand(row, id.from)); });
+      });
+    } else if (!local.length) error = error || '内蔵の一覧 (qmkboards.js) を読み込めませんでした。';
+    if (st.searchToken !== token) return;          // あとから探し直した
+    // この PC の定義 (キーマップも使える) を優先し、同じ配線の内蔵の一覧は省く
+    const seen = new Set();
+    const list = [];
+    local.concat(builtin).forEach((c) => {
+      const k = c.kb + '|' + wiringKey(c.parsed.wiring);
+      if (seen.has(k)) return;
+      seen.add(k);
+      list.push(withFit(c));
+    });
+    sortCands(list);
+    st.search = { busy: false, list: list, error: error, ids: ids };
+    // 自動で選ぶ: このアプリで作ったもの、または JSON と同じ大きさの候補が (配線として) 1 つだけのとき
     const best = list.filter((c) => c.fit === 2);
-    if (!st.def && best.length && (best.length === 1 || best[0].own)) chooseDef(best[0]);
+    if (!st.def && best.length && (best[0].own || best.every((c) => wiringKey(c.parsed.wiring) === wiringKey(best[0].parsed.wiring)))) {
+      chooseDef(best[0], true);
+    }
     render();
+  }
+
+  /** 名前で探す (内蔵の一覧から。フォルダ名・名前・メーカー) */
+  function nameMatches(q) {
+    const boards = window.QmkBoards;
+    const words = q.toLowerCase().split(/[\s/_-]+/).filter(Boolean);
+    if (!boards || !words.length) return [];
+    const out = [];
+    for (const row of boards.list) {
+      const hay = (row[0] + ' ' + (row[1] || '') + ' ' + (row[2] || '')).toLowerCase().replace(/[/_-]+/g, ' ');
+      if (words.every((w) => hay.indexOf(w) >= 0)) {
+        out.push(withFit(boardCand(row, 'name')));
+        if (out.length >= 200) break;
+      }
+    }
+    return sortCands(out).slice(0, 40);
   }
 
   function parseKeymapFile(name, text, parsed) {
@@ -149,13 +266,13 @@
     } catch (e) { return null; }
   }
 
-  function chooseDef(c) {
-    st.def = { label: c.label + ' / keyboards/' + c.kb, own: c.own, parsed: c.parsed, keymap: null };
+  function chooseDef(c, auto) {
+    st.def = { key: candKey(c), label: (c.builtin ? '内蔵の一覧 (QMK)' : c.label) + ' / keyboards/' + c.kb, own: c.own, parsed: c.parsed, keymap: null };
     if (c.keymap) {
       const km = parseKeymapFile(c.keymap.name, c.keymap.text, c.parsed);
       if (km) st.def.keymap = Object.assign(km, { from: 'keymaps/' + c.keymap.keymap + '/' + c.keymap.name });
     }
-    st.src = 'qmk';
+    if (!auto || !st.srcUser) st.src = 'qmk';
   }
 
   async function onDefFiles(files) {
@@ -175,7 +292,7 @@
     }
     if (!defs.length) { alert('QMK の定義ファイル (keyboard.json / info.json / config.h / rules.mk) を選んでください。'); return; }
     const parsed = Conv.parseQmkDefinition(defs);
-    st.def = { label: 'ファイル: ' + defs.map((d) => d.name).join(', '), parsed: parsed, keymap: null };
+    st.def = { key: 'file', label: 'ファイル: ' + defs.map((d) => d.name).join(', '), parsed: parsed, keymap: null };
     if (kms.length) {
       const km = parseKeymapFile(kms[0].name, kms[0].text, parsed);
       if (km) st.def.keymap = Object.assign(km, { from: kms[0].name });
@@ -252,11 +369,20 @@
       if (!kb.layerCount) throw new Error('キーマップのレイヤー数を読めませんでした');
       kb.busy = '';
       if (st.via && sameUsb()) await readKeymap();
+      else if (st.via) refreshForKb();
     } catch (e) {
       kb.busy = '';
       kb.error = e.message || String(e);
     }
     render();
+  }
+
+  /** JSON と USB ID が違うキーボードを接続したとき: キーボードの USB ID でも記録と定義を探し直す */
+  function refreshForKb() {
+    const mem = findMemory();
+    if (mem && !st.memory) { st.memory = mem; autoSource(); }
+    if (!st.def && st.src !== 'memory') search();
+    else render();
   }
 
   async function readKeymap() {
@@ -432,8 +558,12 @@
       if (kb.busy) body += '<div class="msg info">' + esc(kb.busy) + '</div>';
       if (kb.error) body += '<div class="msg warn">' + esc(kb.error) + '</div>';
       if (st.via && !usbOk) {
-        body += '<div class="msg warn">VIA の JSON (' + esc(st.via.vid + ':' + st.via.pid) + ') と USB ID が違います。別のキーボードか、別の JSON かもしれません。' +
-          (kb.client && !kb.busy ? ' <button class="link" data-act="hid-read">それでもキーマップを読む</button>' : '') + '</div>';
+        body += '<div class="msg warn"><b>USB ID が VIA の JSON (' + esc(st.via.vid + ':' + st.via.pid) + ') と違います。</b>' +
+          '今のファームウェアと JSON が別のもの (別のリビジョンや、別の人が作ったファームウェア) かもしれません。' +
+          '<ul class="cv-ul"><li>ピンは、キーボードと JSON の両方の USB ID で探します。見つからなければ「ピン」で名前で探せます</li>' +
+          '<li>Vial は配列をファームウェアに入れるので、USB ID が違っても使えます (書き込むファームウェアは JSON の USB ID にします)</li>' +
+          '<li>今のキーマップは、キーボードの行と列の数が JSON と同じなら読み込めます' +
+          (kb.client && !kb.busy && !kb.layers ? ' → <button class="link" data-act="hid-read">キーマップを読む</button>' : '') + '</li></ul></div>';
       }
       if (kb.layers) {
         body += '<div class="msg ok">今のキーマップを読み込みました (' + kb.layers.length + ' レイヤー)。' +
@@ -461,29 +591,19 @@
     if (st.src === 'memory' && st.memory) {
       const d = new Date(st.memory.savedAt || Date.now());
       body += '<p class="cv-note">' + icon('history') + '<span>このアプリで ' + (d.getMonth() + 1) + '/' + d.getDate() + ' に作った「' + esc(st.memory.name || '') +
-        '」の配線を使います (USB ID が同じキーボード)。</span></p>';
+        '」の配線を使います (USB ID ' + esc(st.memory.vid + ':' + st.memory.pid) + ')。</span></p>';
     } else if (st.src === 'qmk') {
+      st.shown = currentList();
       body += '<div class="row-btns">' +
-        (desktop && desktop.findQmkDefinitions ? '<button class="btn small" data-act="search"' + (st.search && st.search.busy ? ' disabled' : '') + '>' + icon('search') + 'QMK から探す</button>' : '') +
-        '<button class="btn small" data-act="def-files">' + icon('folder') + '定義ファイルを読み込む…</button>' +
-        info('QMK のキーボードの定義 (keyboard.json / info.json、古いものは config.h と rules.mk) から、行と列のピン・ダイオードの向き・マイコンを読みます。keymap.c / keymap.json も一緒に選ぶと、キーマップも使えます。' +
-          (desktop ? '\n「QMK から探す」は、この PC の qmk_firmware / vial-qmk から USB ID が同じキーボードを探します (このアプリで前にビルドしたものも見つかります)。' : '')) + '</div>';
-      const s = st.search;
-      if (s && s.busy) body += '<div class="msg info">qmk_firmware / vial-qmk を探しています…</div>';
-      else if (s && s.error) body += '<div class="msg warn">' + esc(s.error) + '</div>';
-      else if (s && !s.list.length) body += '<div class="msg warn">USB ID ' + esc(st.via.vid + ':' + st.via.pid) + ' のキーボードは見つかりませんでした。定義ファイルを読み込むか、手で入力してください。</div>';
-      if (s && s.list.length) {
-        body += '<div class="cv-list">' + s.list.slice(0, 12).map((c2, i) => {
-          const on = st.def && st.def.label === c2.label + ' / keyboards/' + c2.kb;
-          const w = c2.parsed.wiring;
-          const desc = c2.parsed.problems.length ? c2.parsed.problems[0] : TARGET_LABEL(w.target).split(' (')[0] + ' · ' + w.rows.length + ' 行 × ' + w.cols.length + ' 列' +
-            (c2.fit === 1 ? ' (JSON と違う)' : '');
-          return '<button class="cv-opt' + (on ? ' on' : '') + (c2.fit ? '' : ' bad') + '" data-act="def-pick" data-i="' + i + '"' + (c2.fit ? '' : ' disabled') + '>' +
-            '<b>' + esc(c2.kb) + (c2.own ? '<span class="badge good">このアプリで作成</span>' : '') + '</b><small>' + esc(c2.label + ' · ' + desc) + '</small></button>';
-        }).join('') + '</div>';
-      }
+        '<button class="btn small" data-act="search"' + (st.search && st.search.busy ? ' disabled' : '') + '>' + icon('search') + 'USB ID で探す</button>' +
+        '<button class="btn small" data-act="def-files">' + icon('folder') + '定義ファイルを読み込む…</button>' + info(DEF_TIP) + '</div>' +
+        '<label class="cv-search">' + icon('search') + '<input data-q placeholder="名前で探す (例: reviung41、kbd67)" value="' + esc(st.query) + '" spellcheck="false" autocomplete="off"></label>' +
+        '<div id="cvSearchMsg">' + searchMsg() + '</div><div id="cvDefList" class="cv-list">' + defListHtml(st.shown) + '</div>';
       if (st.def) {
-        body += '<p class="cv-note">' + icon('file') + '<span>' + esc(st.def.label) + '</span></p>' + msgs(st.def.parsed.problems, 'err') + msgs(st.def.parsed.notes, 'warn');
+        const P = st.def.parsed;
+        const who = [P.name, P.manufacturer, P.vid && P.pid ? 'USB ' + P.vid + ':' + P.pid : ''].filter(Boolean).join(' · ');
+        body += '<p class="cv-note">' + icon('file') + '<span><b>' + esc(st.def.label) + '</b>' + (who ? '<br>' + esc(who) : '') + '</span></p>' +
+          msgs(P.problems, 'err') + msgs(P.notes, 'warn');
       }
     } else if (st.src === 'manual') {
       const m = st.manual;
@@ -502,6 +622,61 @@
     const ok = c && c.w && !c.problems.some((p) => /ピン|行|列|マイコン|ダイオード/.test(p));
     const sum = c && c.w ? esc(TARGET_LABEL(c.w.target).split(' (')[0] + ' · ' + c.w.rows.length + '×' + c.w.cols.length) : '未設定';
     return card('pins', 3, 'ピン (配線)', !st.via ? 'todo' : ok ? 'done' : 'active', sum, st.via ? body : '<p class="muted cv-wait">VIA の JSON を選ぶと設定できます</p>');
+  }
+
+  const DEF_TIP = 'QMK のキーボードの定義から、行と列のピン・ダイオードの向き・マイコンを読みます。\n' +
+    '・USB ID で探す: VIA の JSON と、接続したキーボードの USB ID で探します\n' +
+    '・名前で探す: キーボードの名前やフォルダ名 (QMK の keyboards の下の名前) で探します\n' +
+    '探すのは、内蔵の一覧 (QMK にある、このアプリで変換できるキーボード 約 1,800 種類)' +
+    (desktop ? 'と、この PC の qmk_firmware / vial-qmk (このアプリで前にビルドしたものも) です。' : 'です。') + '\n' +
+    '・定義ファイルを読み込む: keyboard.json / info.json (古いものは config.h と rules.mk)。keymap.c / keymap.json も一緒に選ぶと、キーマップも使えます。';
+
+  /** いま一覧に出す候補 (名前を入れていれば名前で、なければ USB ID で探した結果) */
+  function currentList() {
+    if (st.query.trim().length >= 2) return nameMatches(st.query.trim());
+    return st.search && !st.search.busy ? st.search.list.slice(0, 12) : [];
+  }
+
+  function searchMsg() {
+    const s = st.search;
+    if (st.query.trim().length >= 2) {
+      if (!window.QmkBoards) return '<div class="msg info">一覧を読み込んでいます…</div>';
+      return st.shown.length ? '' : '<div class="msg warn">「' + esc(st.query.trim()) + '」に合うキーボードは見つかりませんでした。</div>';
+    }
+    if (!s) return '';
+    if (s.busy) return '<div class="msg info">' + (desktop && desktop.findQmkDefinitions ? '内蔵の一覧と、この PC の qmk_firmware / vial-qmk から' : '内蔵の一覧から') + '探しています…</div>';
+    const ids = s.ids.map((i) => i.vid + ':' + i.pid + ' (' + FROM_LABEL[i.from] + ')').join('、');
+    if (!s.list.length) {
+      return '<div class="msg warn">USB ID ' + esc(ids) + ' のキーボードは見つかりませんでした。上の欄に名前を入れて探すか、定義ファイルを読み込むか、「手で入力」してください。' +
+        (s.error ? '<br><span class="muted">' + esc(s.error) + '</span>' : '') + '</div>';
+    }
+    return '<div class="cv-found">USB ID ' + esc(ids) + ' で ' + s.list.length + ' 件</div>';
+  }
+
+  function defListHtml(list) {
+    return list.map((c, i) => {
+      const on = st.def && st.def.key === candKey(c);
+      const P = c.parsed, w = P.wiring;
+      const desc = P.problems.length ? P.problems[0] : TARGET_LABEL(w.target).split(' (')[0] + ' · ' + w.rows.length + ' 行 × ' + w.cols.length + ' 列' +
+        (c.fit === 1 ? ' (JSON は ' + st.via.rows + ' × ' + st.via.cols + ')' : '');
+      const meta = [P.name, P.vid && P.pid ? 'USB ' + P.vid + ':' + P.pid : '', c.builtin ? '内蔵の一覧' : c.label].filter(Boolean).join(' · ');
+      const badges = (c.own ? '<span class="badge good">このアプリで作成</span>' : '') +
+        (c.from === 'kb' ? '<span class="badge boot">キーボードと同じ USB ID</span>' : '') +
+        (c.from === 'json' && usbIds().length > 1 ? '<span class="badge">JSON と同じ USB ID</span>' : '');
+      return '<button class="cv-opt' + (on ? ' on' : '') + (c.fit ? '' : ' bad') + '" data-act="def-pick" data-i="' + i + '"' + (c.fit ? '' : ' disabled') + '>' +
+        '<b>' + esc(c.kb) + badges + '</b><small>' + esc(meta) + '</small><small class="cv-desc">' + esc(desc) + '</small></button>';
+    }).join('');
+  }
+
+  /** 候補の一覧だけを描き直す (名前の欄に入力中でもフォーカスが外れないように) */
+  function renderSearch() {
+    const list = document.getElementById('cvDefList'), msg = document.getElementById('cvSearchMsg');
+    if (!list || !msg) return;
+    st.shown = currentList();
+    list.innerHTML = defListHtml(st.shown);
+    msg.innerHTML = searchMsg();
+    const b = document.querySelector('#cv-pins [data-act="search"]');
+    if (b) b.disabled = !!(st.search && st.search.busy);
   }
 
   function wiringBlock(c) {
@@ -679,11 +854,12 @@
       case 'probe-disconnect': A.disconnectProbe(); break;
       case 'src':
         st.src = el.dataset.v;
+        st.srcUser = true;
         render();
-        if (st.src === 'qmk' && !st.search && !st.def && desktop && desktop.findQmkDefinitions) search();
+        if (st.src === 'qmk' && !st.search && !st.def) search();
         break;
       case 'search': search(); break;
-      case 'def-pick': { const c = st.search && st.search.list[+el.dataset.i]; if (c) { chooseDef(c); render(); } break; }
+      case 'def-pick': { const c = st.shown[+el.dataset.i]; if (c) { chooseDef(c); render(); } break; }
       case 'def-files': { const fi = $('#convDefInput'); fi.value = ''; fi.click(); break; }
       case 'km': st.kmSrc = el.dataset.v; st.layer = 0; render(); break;
       case 'layer': st.layer = +el.dataset.v; renderPreview(lastC); break;
@@ -691,9 +867,16 @@
       case 'zip': doExport('zip'); break;
       case 'vialjson': doExport('vial'); break;
       case 'flash-file': { const c = compute(); A.pickFirmwareFile(c && c.w ? c.w.target : undefined); break; }
-      case 'to-editor':
-        if (st.via && confirm('「キーボードを作る」の画面で、この VIA の JSON を読み込み、KBProbe でピンを調べますか？')) A.openViaInEditor(st.via.raw);
+      case 'to-editor': {
+        if (!st.via) break;
+        // 読み込んだキーマップ (接続したキーボード・QMK の定義・前に作ったとき) は引き継ぐ
+        const carry = kmSource() === 'empty' ? null : layers();
+        const msg = '「キーボードを作る」の画面で、この VIA の JSON を読み込み、KBProbe でピンを調べますか？' +
+          (carry ? '\n\n今のキーマップ (' + carry.length + ' レイヤー) も引き継ぎます。' : '') +
+          (st.kb && st.kb.connected ? '\n\n※ KBProbe を書き込むと、キーボードの今のファームウェアは消えます (キーマップは読み込み済みです)。' : '');
+        if (confirm(msg)) A.openViaInEditor(st.via.raw, carry);
         break;
+      }
       case 'qmk-recheck': refreshQmk(true); break;
       default: break;
     }
@@ -707,6 +890,12 @@
       onAction(el.dataset.act, el);
     });
     view.addEventListener('input', (e) => {
+      if (e.target.dataset && e.target.dataset.q != null) {
+        st.query = e.target.value;
+        if (st.query.trim().length >= 2 && !window.QmkBoards) loadBoards().then(renderSearch);
+        renderSearch();
+        return;
+      }
       const k = e.target.dataset && e.target.dataset.m;
       if (!k) return;
       st.manual[k] = e.target.value;

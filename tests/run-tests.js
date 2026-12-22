@@ -835,6 +835,34 @@ atest('Caterina: 検証の失敗を検出する', async () => {
   await assert.rejects(Flash.flashCaterina(dev, new Uint8Array(400).fill(0x42)), /検証に失敗/);
 });
 
+test('変換: QMK の matrix_pins の null は NO_PIN', () => {
+  const p = Conv.parseQmkDefinition([{ name: 'keyboard.json', text: JSON.stringify({
+    processor: 'atmega32u4', bootloader: 'caterina', usb: { vid: '0xFEED', pid: '0x0001' },
+    matrix_pins: { rows: [null, 'D1'], cols: ['B1', null, 'B3'] },
+  }) }]);
+  assert.deepStrictEqual(p.problems, []);
+  assert.deepStrictEqual(p.wiring.rows, ['NO_PIN', 'D1']);
+  assert.deepStrictEqual(p.wiring.cols, ['B1', 'NO_PIN', 'B3']);
+});
+
+test('変換: 内蔵の QMK キーボード一覧 (qmkboards.js) は変換できる配線だけ', () => {
+  const Q = require(js('qmkboards.js'));
+  assert.deepStrictEqual(Q.fields, ['k', 'n', 'm', 'v', 'p', 't', 'r', 'c', 'd']);
+  assert.ok(Q.list.length > 1000, 'entries: ' + Q.list.length);
+  const seen = new Set();
+  Q.list.forEach((r) => {
+    assert.ok(['promicro', 'elitec', 'rp2040'].includes(r[5]), r[0] + ' target ' + r[5]);
+    assert.ok(!r[3] || /^[0-9A-F]{4}$/.test(r[3]), r[0] + ' vid ' + r[3]);
+    const w = { target: r[5], rows: r[6].split(' '), cols: r[7].split(' '), diode: r[8] === 'R' ? 'ROW2COL' : 'COL2ROW' };
+    assert.deepStrictEqual(Conv.checkWiring(w, { rows: w.rows.length, cols: w.cols.length, keys: [] }), [], r[0]);
+    const key = r.join('|');
+    assert.ok(!seen.has(key), 'duplicate ' + r[0]);
+    seen.add(key);
+  });
+  const rv = Q.list.find((r) => r[0] === 'reviung/reviung41');
+  assert.ok(rv && rv[3] === '7807' && rv[5] === 'promicro', JSON.stringify(rv));
+});
+
 atest('Caterina: 実際の QMK ファームウェア (あれば)', async () => {
   const fs = require('fs');
   const f = process.env.KBMM_TEST_HEX;
